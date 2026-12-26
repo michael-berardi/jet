@@ -1,0 +1,29 @@
+# Build output
+/build/
+/dist/
+.clack-out/
+*.air
+*.metallib
+*.metalar
+*.o
+*.dSYM/
+
+# Release archives
+*.tar.gz
+SHA256SUMS
+
+# Models
+*.gguf
+*.safetensors
+
+# macOS and editors
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# Local files
+.env
+.env.*
+*.log
+/tmp/

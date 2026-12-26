@@ -1,0 +1,13 @@
+[package]
+name = "jet"
+version = "0.1.0"
+description = "High-speed native Apple silicon LLM inference engine in Clack with Metal 4.0 and DFlash2 speculative decoding."
+license = "Apache-2.0"
+repository = "https://github.com/michael-berardi/jet"
+
+[dependencies]
+
+[build]
+c_flags = ["-Iplatform/macos", "-Ikernels", "-O3"]
+macos_frameworks = ["Foundation", "Metal", "Accelerate", "ImageIO", "CoreGraphics"]
+macos_c_sources = ["platform/macos/jet_metal4.m"]
