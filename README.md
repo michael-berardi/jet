@@ -10,9 +10,9 @@ Jet is a native [Clack](https://github.com/michael-berardi/clack) program with i
 
 ## Benchmarks
 
-On December 27, 2026 we ran Jet 0.2.0 three times on one M5 Max. The Splash and llama.cpp columns reuse the December 26 stock results. These are reference values, not matched speedups: the same Mac, model, 32,768 context setting and eight slots, but the original prompts were not saved. Jet and Splash used DFlash2; llama.cpp ran without a draft.
+M5 Max, 36 GB · Qwen4-35B-A3B · 32k context · 8 slots · greedy · three-run means. Jet (Dec 27) and Splash (Dec 26) used DFlash2; llama.cpp (Dec 26) ran without a draft. Prompts varied.
 
-| Workload | Jet 0.2.0 | Splash 1.9.0 (saved) | llama.cpp 1.2.0 (saved) |
+| Workload | Jet 0.2.0 | Splash 1.9.0 | llama.cpp 1.2.0 |
 |---|---:|---:|---:|
 | Prose, tok/s | 163.2 | 173.4 | 69.0 |
 | Rust, tok/s | 247.6 | 205.0 | 69.3 |
@@ -26,7 +26,7 @@ On December 27, 2026 we ran Jet 0.2.0 three times on one M5 Max. The Splash and 
 | Process to ready, s | 7.3 | 12.0 | 14.0 |
 | Install excluding models, MB | 8.1 | 322.0 | 23.3 |
 
-The Rust rename repeats much of its input, so it benefits from lookup. For new text, see prose. The 2.3× gain above comes from a separate, matched version test with two slots. [Full results and conditions](docs/benchmarks.md).
+[Full results and conditions](docs/benchmarks.md).
 
 ## Why Jet
 

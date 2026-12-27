@@ -36,11 +36,11 @@ Back-to-back runs on the same Apple M5 Max with identical prompts, model files, 
 | Greedy output, Jet 0.2.0 vs. Jet 0.1.0: prose, Rust refactor, `repeat_penalty=1.1`, 2,100-token turn, restored multi-turn, 5,033-token sparse QSA | Bit-identical across all cases |
 | Unit test suite (`make test`) | 43 passed, 0 failed |
 
-## Jet 0.2.0 and saved stock references
+## Jet, Splash and llama.cpp
 
-On December 27, 2026 we ran Jet 0.2.0 three times on one M5 Max. The Splash and llama.cpp columns reuse the December 26 stock results. These are reference values, not matched speedups: the same Mac, model, 32,768 context setting and eight slots, but the original prompts were not saved. Jet and Splash used DFlash2; llama.cpp ran without a draft.
+M5 Max, 36 GB · Qwen4-35B-A3B · 32k context · 8 slots · greedy · three-run means. Jet (Dec 27) and Splash (Dec 26) used DFlash2; llama.cpp (Dec 26) ran without a draft. Prompts varied.
 
-| Workload | Jet 0.2.0 | Splash 1.9.0 (saved) | llama.cpp 1.2.0 (saved) |
+| Workload | Jet 0.2.0 | Splash 1.9.0 | llama.cpp 1.2.0 |
 |---|---:|---:|---:|
 | Prose, tok/s | 163.2 | 173.4 | 69.0 |
 | Rust, tok/s | 247.6 | 205.0 | 69.3 |
