@@ -1098,6 +1098,8 @@ struct Draft {
 
 /// Activations, sized for `chunk` rows unless noted.
 struct Scratch {
+    /// One immutable shared zero layer is the initial state for every fresh sequence.
+    zero_state: Buf,
     tokens: Buf,
     /// Of drafted rows, counted from the first row of the sequence: the row before, and the mask of the path to it.
     parents: Buf,
@@ -1410,6 +1412,13 @@ pub struct Engine {
     pub stats: Stats,
 }
 
+fn copy_snapshot(ctx: i64, from: i64, read: i64, to: i64, write: i64, bytes: i64) -> Result<(), String> {
+    if ffi::m4_copy(ctx, from, read, to, write, bytes) != 0 {
+        return Err("cannot copy the prompt snapshot".to_string());
+    }
+    Ok(())
+}
+
 fn is_qsa(layer: usize) -> bool {
     (layer + 1) % 4 == 0
 }
@@ -1718,6 +1727,7 @@ fn allocate_scratch(gpu: &Gpu, chunk: i64, batch: i64, vocab: i64, kv_ctx: i64) 
     let arrived = gpu.alloc(256, false)?;
     ffi::m4_zero(gpu.ctx, arrived.id, 0, 256);
     Ok(Scratch {
+        zero_state: gpu.alloc(GDN_STATE_ELEMENTS * 4, false)?,
         tokens: rows(4)?,
         parents: rows(4)?,
         ancestors: rows(4)?,
@@ -2127,20 +2137,21 @@ impl Engine {
             kv: g.alloc(entries * self.kv_entry_bytes(), true)?,
             kv_scale: g.alloc(if self.kv_format == 0 { 256 } else { entries * 4 }, true)?,
             kv_block_scale: g.alloc(if self.kv_format == 2 { entries * 16 } else { 256 }, true)?,
-            index_tail: [g.alloc(index_tail, true)?, g.alloc(index_tail, true)?],
+            // CPU snapshot copies require shared storage on both sides.
+            index_tail: [g.alloc(index_tail, false)?, g.alloc(index_tail, false)?],
             index_blocks: g.alloc(index_blocks, true)?,
             state: [g.alloc(state, false)?, g.alloc(state, false)?],
             conv: [g.alloc(conv, false)?, g.alloc(conv, false)?],
             ple: [g.alloc(ple, false)?, g.alloc(ple, false)?],
-            draft_keys: g.alloc(ring, true)?,
-            draft_values: g.alloc(ring, true)?,
+            draft_keys: g.alloc(ring, false)?,
+            draft_values: g.alloc(ring, false)?,
             ple_next: g.alloc(VERIFY_ROWS * PLE_ROW_BYTES, false)?,
             saved_state: g.alloc(state, false)?,
             saved_conv: g.alloc(gdn * 3 * WIDTH * 2, false)?,
             saved_ple: g.alloc(9 * WIDTH * 2, false)?,
-            saved_index_tail: g.alloc(qsa * 3 * 256, true)?,
-            saved_draft_keys: g.alloc(ring, true)?,
-            saved_draft_values: g.alloc(ring, true)?,
+            saved_index_tail: g.alloc(qsa * 3 * 256, false)?,
+            saved_draft_keys: g.alloc(ring, false)?,
+            saved_draft_values: g.alloc(ring, false)?,
         };
         self.slots[slot].bufs = Some(bufs);
         Ok(())
@@ -2256,7 +2267,7 @@ impl Engine {
         self.slots[slot].pictures = pictures;
         if keep < self.slots[slot].tokens.len() || keep == 0 {
             self.pending.retain(|p| p.slot != slot);
-            if keep == 0 { self.clear(slot) } else { self.restore(slot) }
+            if keep == 0 { self.clear(slot) } else { self.restore(slot)? }
         }
         let s = &mut self.slots[slot];
         s.tokens.truncate(keep);
@@ -2292,7 +2303,6 @@ impl Engine {
         let layers = self.gdn.len() as i64;
         let qsa = self.qsa.len() as i64;
         let b = self.bufs(slot);
-        ffi::m4_zero(ctx, b.state[0].id, 0, layers * self.state_bytes());
         for l in 0..layers {
             ffi::m4_zero(ctx, b.conv[0].id, l * (3 + VERIFY_ROWS) * WIDTH * 2, 3 * WIDTH * 2);
         }
@@ -2309,7 +2319,7 @@ impl Engine {
     }
 
     /// Keeps the state at the end of the prompt: the next turn of a chat continues from there.
-    fn save(&mut self, slot: usize) {
+    fn save(&mut self, slot: usize) -> Result<(), String> {
         let ctx = self.gpu.ctx;
         let layers = self.gdn.len() as i64;
         let qsa = self.qsa.len() as i64;
@@ -2318,48 +2328,50 @@ impl Engine {
         let (state_at, conv_at) = (self.slots[slot].state_at, self.slots[slot].conv_at);
         let ring = if self.draft.is_some() { DRAFT_LAYERS as i64 * 2 * DRAFT_WINDOW * 128 * 2 } else { 0 };
         let b = self.bufs(slot);
-        ffi::m4_copy(ctx, b.state[state_at].id, 0, b.saved_state.id, 0, layers * self.state_bytes());
+        copy_snapshot(ctx, b.state[state_at].id, 0, b.saved_state.id, 0, layers * self.state_bytes())?;
         for l in 0..layers {
             let from = l * (3 + VERIFY_ROWS) * WIDTH * 2 + row;
-            ffi::m4_copy(ctx, b.conv[conv_at].id, from, b.saved_conv.id, l * 3 * WIDTH * 2, 3 * WIDTH * 2);
+            copy_snapshot(ctx, b.conv[conv_at].id, from, b.saved_conv.id, l * 3 * WIDTH * 2, 3 * WIDTH * 2)?;
         }
-        ffi::m4_copy(ctx, b.ple[conv_at].id, row, b.saved_ple.id, 0, 9 * WIDTH * 2);
+        copy_snapshot(ctx, b.ple[conv_at].id, row, b.saved_ple.id, 0, 9 * WIDTH * 2)?;
         for q in 0..qsa {
             let from = q * (3 + VERIFY_ROWS) * 256 + idx_row;
-            ffi::m4_copy(ctx, b.index_tail[conv_at].id, from, b.saved_index_tail.id, q * 3 * 256, 3 * 256);
+            copy_snapshot(ctx, b.index_tail[conv_at].id, from, b.saved_index_tail.id, q * 3 * 256, 3 * 256)?;
         }
         if ring > 0 {
-            ffi::m4_copy(ctx, b.draft_keys.id, 0, b.saved_draft_keys.id, 0, ring);
-            ffi::m4_copy(ctx, b.draft_values.id, 0, b.saved_draft_values.id, 0, ring);
+            copy_snapshot(ctx, b.draft_keys.id, 0, b.saved_draft_keys.id, 0, ring)?;
+            copy_snapshot(ctx, b.draft_values.id, 0, b.saved_draft_values.id, 0, ring)?;
         }
         self.slots[slot].saved = self.slots[slot].tokens.len();
+        Ok(())
     }
 
-    fn restore(&mut self, slot: usize) {
+    fn restore(&mut self, slot: usize) -> Result<(), String> {
         let ctx = self.gpu.ctx;
         let layers = self.gdn.len() as i64;
         let qsa = self.qsa.len() as i64;
         let ring = if self.draft.is_some() { DRAFT_LAYERS as i64 * 2 * DRAFT_WINDOW * 128 * 2 } else { 0 };
         let b = self.bufs(slot);
-        ffi::m4_copy(ctx, b.saved_state.id, 0, b.state[0].id, 0, layers * self.state_bytes());
+        copy_snapshot(ctx, b.saved_state.id, 0, b.state[0].id, 0, layers * self.state_bytes())?;
         for l in 0..layers {
             let to = l * (3 + VERIFY_ROWS) * WIDTH * 2;
-            ffi::m4_copy(ctx, b.saved_conv.id, l * 3 * WIDTH * 2, b.conv[0].id, to, 3 * WIDTH * 2);
+            copy_snapshot(ctx, b.saved_conv.id, l * 3 * WIDTH * 2, b.conv[0].id, to, 3 * WIDTH * 2)?;
         }
-        ffi::m4_copy(ctx, b.saved_ple.id, 0, b.ple[0].id, 0, 9 * WIDTH * 2);
+        copy_snapshot(ctx, b.saved_ple.id, 0, b.ple[0].id, 0, 9 * WIDTH * 2)?;
         for q in 0..qsa {
             let to = q * (3 + VERIFY_ROWS) * 256;
-            ffi::m4_copy(ctx, b.saved_index_tail.id, q * 3 * 256, b.index_tail[0].id, to, 3 * 256);
+            copy_snapshot(ctx, b.saved_index_tail.id, q * 3 * 256, b.index_tail[0].id, to, 3 * 256)?;
         }
         if ring > 0 {
-            ffi::m4_copy(ctx, b.saved_draft_keys.id, 0, b.draft_keys.id, 0, ring);
-            ffi::m4_copy(ctx, b.saved_draft_values.id, 0, b.draft_values.id, 0, ring);
+            copy_snapshot(ctx, b.saved_draft_keys.id, 0, b.draft_keys.id, 0, ring)?;
+            copy_snapshot(ctx, b.saved_draft_values.id, 0, b.draft_values.id, 0, ring)?;
         }
         let s = &mut self.slots[slot];
         s.state_at = 0;
         s.conv_at = 0;
         s.conv_row = 0;
         s.index_row = 0;
+        Ok(())
     }
 
     // ---- Generation ----
@@ -2431,7 +2443,7 @@ impl Engine {
             at += 1;
             // Running a short prompt again is cheaper than keeping its state.
             if self.slots[seg.slot].prompt.len() >= SAVED_PROMPT {
-                self.save(seg.slot);
+                self.save(seg.slot)?;
             }
             self.slots[seg.slot].next = token;
             self.slots[seg.slot].generated.push(token);
@@ -2527,6 +2539,18 @@ impl Engine {
     fn fit_batch(&mut self, slots: &Vec<usize>) {
         let mut rows = slots.len();
         for slot in slots.iter() {
+            // Keep verification on the same side of each attention switch as single-token decode.
+            // At position 511 the first row already uses split-K; at 2051 it already uses sparse QSA.
+            let s = &mut self.slots[*slot];
+            let first = s.tokens.len() as i64 + 1;
+            for boundary in [QSA_SPLIT_TOKENS, (TOP_BLOCKS + 1) * 4] {
+                if first < boundary && first + s.proposals.len() as i64 >= boundary {
+                    let keep = (boundary - first - 1) as usize;
+                    s.proposals.truncate(keep);
+                    s.parents.truncate(keep);
+                    s.proposal_odds.truncate(keep);
+                }
+            }
             rows += self.slots[*slot].proposals.len();
         }
         while rows > self.batch as usize {
@@ -2651,7 +2675,8 @@ impl Engine {
             let s = &self.slots[*slot];
             let from = if again { 0 } else { s.conv_row };
             table.push((*row | *rows << 32) as u64);
-            table.push(ffi::m4_gpu_address(ctx, b.state[s.state_at].id, state));
+            let input = if s.tokens.is_empty() { self.s.zero_state } else { b.state[s.state_at].at(state) };
+            table.push(ffi::m4_gpu_address(ctx, input.id, input.off));
             table.push(ffi::m4_gpu_address(ctx, b.state[1 - s.state_at].id, state));
             table.push(ffi::m4_gpu_address(ctx, b.conv[s.conv_at].id, conv + from * WIDTH * 2));
             table.push(ffi::m4_gpu_address(ctx, b.conv[1 - s.conv_at].id, conv));
@@ -2713,7 +2738,7 @@ impl Engine {
         gpu.bind(2, keys);
         gpu.bind(3, solutions);
         gpu.bind(4, w.norm);
-        gpu.bind(5, b.state[at].at(off));
+        gpu.bind(5, if seg.pos == 0 { s.zero_state } else { b.state[at].at(off) });
         gpu.bind(6, b.state[1 - at].at(off));
         gpu.bind(7, s.mixed.at(seg.row * 8192));
         self.gdn_params(8, seg.rows(), false);
@@ -2933,7 +2958,7 @@ impl Engine {
         (seg.pos + seg.rows()) / 4 > TOP_BLOCKS
     }
 
-    fn encode_qsa(&self, q: usize, segs: &Vec<Segment>, rows: i64) {
+    fn encode_qsa(&self, q: usize, segs: &Vec<Segment>, rows: i64, cache_only: bool) {
         let gpu = &self.gpu;
         let s = &self.s;
         let w = &self.qsa[q];
@@ -2998,6 +3023,8 @@ impl Engine {
             gpu.groups(entries, 1, 128);
         }
         gpu.barrier();
+        // Intermediate prompt chunks need the final layer's KV and index, but not its output.
+        if cache_only { return; }
         if any_sparse {
             gpu.set(if tree { self.pso.select_tree } else { self.pso.select_lanes });
             gpu.bind(0, s.index_queries);
@@ -3094,7 +3121,6 @@ impl Engine {
         let dots = short && !w.shared_gate.packed;
         let shared_gate_up = || {
             gpu.set(if int8 { gpu.int8_shared_gate_up } else { gpu.shared_gate_up[shared] });
-            params(0);
             gpu.bind(1, if int8 { gpu.codes } else { s.hidden });
             gpu.bind(2, w.shared_gate.buf);
             gpu.bind(3, w.shared_up.buf);
@@ -3111,7 +3137,6 @@ impl Engine {
         };
         let shared_down = || {
             gpu.set(if int8 { gpu.int8_shared_down } else { gpu.shared_down[shared] });
-            params(0);
             gpu.bind(1, s.shared_mid);
             gpu.bind(2, w.shared_down.buf);
             gpu.bind(3, s.shared);
@@ -3133,7 +3158,6 @@ impl Engine {
             } else {
                 gpu.gate_up[w.gate.kind()]
             });
-            params(0);
             gpu.bind(1, if int8 { gpu.codes } else { s.hidden });
             gpu.bind(2, s.tiles);
             gpu.bind(3, w.gate.buf);
@@ -3153,6 +3177,7 @@ impl Engine {
         let routed = w.gate.packed && rows <= ROUTE_ROWS;
         if routed && w.router.ty == BF16 && w.shared_scalar.ty == BF16 && rows <= ROUTER_ROWS {
             // Routes, and beside them the shared expert: its second half beside the first of the others.
+            // Buffer 0 holds the same MoE parameters through route, both experts and combine.
             gpu.set(self.pso.router);
             params(0);
             gpu.bind(1, s.hidden);
@@ -3173,16 +3198,16 @@ impl Engine {
             gate_up();
             shared_down();
             gpu.barrier();
-            return self.encode_experts_down(w, rows, flags, int8);
+            return self.encode_experts_down(w, rows, int8);
         }
         gpu.linear_exact(&w.router, s.hidden, HIDDEN, s.router, EXPERTS, rows, 0);
         gpu.linear_exact(&w.shared_scalar, s.hidden, HIDDEN, s.shared_logit, 1, rows, 0);
         if int8 {
             gpu.barrier();
         }
+        params(0);
         shared_gate_up();
         gpu.barrier();
-        params(0);
         gpu.bind(1, s.router);
         gpu.bind(2, s.shared_logit);
         gpu.bind(3, s.ids);
@@ -3210,7 +3235,6 @@ impl Engine {
         gpu.barrier();
         if !routed {
             gpu.set(self.pso.group);
-            params(0);
             gpu.bind(1, s.ids);
             gpu.bind(2, counts);
             gpu.bind(3, s.grouped);
@@ -3222,7 +3246,7 @@ impl Engine {
         }
         gate_up();
         gpu.barrier();
-        self.encode_experts_down(w, rows, flags, int8);
+        self.encode_experts_down(w, rows, int8);
     }
 
     fn moe_params(&self, w: &Moe, index: i64, rows: i64, flags: i64) {
@@ -3234,7 +3258,7 @@ impl Engine {
     }
 
     /// The second half of the experts, and the sum of what all of them give.
-    fn encode_experts_down(&self, w: &Moe, rows: i64, flags: i64, int8: bool) {
+    fn encode_experts_down(&self, w: &Moe, rows: i64, int8: bool) {
         let gpu = &self.gpu;
         let s = &self.s;
         // The dispatch that routes up to VERIFY_ROWS rows writes the grid for the split kernel.
@@ -3246,7 +3270,6 @@ impl Engine {
         } else {
             gpu.down[w.down.kind()]
         });
-        self.moe_params(w, 0, rows, flags);
         gpu.bind(1, s.mid);
         gpu.bind(2, s.tiles);
         gpu.bind(3, w.down.buf);
@@ -3257,7 +3280,6 @@ impl Engine {
         ffi::m4_cmd_dispatch_indirect(gpu.ctx, s.args.id, 12, if split { 64 } else { 128 }, 1, 1);
         gpu.barrier();
         gpu.set(self.pso.combine);
-        self.moe_params(w, 0, rows, flags);
         gpu.bind(1, s.expert_out);
         gpu.bind(2, s.route_pos);
         gpu.bind(3, s.weights);
@@ -3436,6 +3458,7 @@ impl Engine {
         }
         gpu.mark(HYPER);
 
+        let cache_only = segs.iter().all(|seg| seg.output == Output::None);
         let mut tap: usize = 0;
         for l in 0..LAYERS {
             if l == PLE_LAYER {
@@ -3464,7 +3487,9 @@ impl Engine {
             }
             gpu.mark(HYPER);
             if is_qsa(l) {
-                self.encode_qsa(l / 4, segs, rows);
+                let last_cache = cache_only && l + 1 == LAYERS;
+                self.encode_qsa(l / 4, segs, rows, last_cache);
+                if last_cache { break; }
             } else {
                 self.encode_gdn(l - l / 4, segs, rows, decode);
             }
@@ -3618,6 +3643,15 @@ impl Engine {
             gpu.groups(outputs, 1, 64);
             gpu.barrier();
         }
+        // The head packs output rows contiguously. Each argmax group reduces exactly one row.
+        if segs.len() > 1 && outputs > 0 && segs.iter().all(|seg| seg.outputs() == 0 || self.slot_choice(seg.slot) == Choice::Greedy) {
+            gpu.set(self.pso.argmax);
+            gpu.bind(0, s.logits);
+            gpu.bind(1, s.selected);
+            ffi::m4_cmd_set_u32x8(gpu.ctx, 2, outputs, self.vocab, 0, 0, 1, 0, 0, 0);
+            gpu.groups(outputs, 1, 1024);
+            return;
+        }
         let mut row: i64 = 0;
         for seg in segs.iter() {
             let n = seg.outputs();
@@ -3752,7 +3786,7 @@ impl Engine {
                 ffi::m4_cmd_set_u32x8(gpu.ctx, 4, 0, 0, 0, 0, 0, 0, 0, 0);
                 self.draft_params(5, d.block, p.pos);
                 gpu.bind(6, if drafted(lane) { d.paths } else { d.kept }.at(lane as i64 * 4));
-                gpu.groups(2, p.rows(), 128);
+                gpu.groups(2, p.rows(), 32);
             }
         }
     }
