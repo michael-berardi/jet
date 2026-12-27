@@ -80,7 +80,8 @@ kernel void jet_rmsnorm_t(
     uint nsg [[simdgroups_per_threadgroup]])
 {
     threadgroup float partial[64];
-    device const packed_vec<T, 4> *in = (device const packed_vec<T, 4> *)(src + ulong(row) * p.in_stride);
+    const uint src_row = p.flags > 1u ? (row / (p.flags - 1u)) * p.flags + 1u + (row % (p.flags - 1u)) : row;
+    device const packed_vec<T, 4> *in = (device const packed_vec<T, 4> *)(src + ulong(src_row) * p.in_stride);
     device packed_vec<T, 4> *out = (device packed_vec<T, 4> *)(dst + ulong(row) * p.row_stride);
     float sq = 0.0f;
     for (uint d = tid; d < p.K / 4; d += tgs) { const float4 x = float4(vec<T, 4>(in[d])); sq += dot(x, x); }
@@ -411,4 +412,41 @@ kernel void jet_tree_compact_rows(
     for (uint left = path; left; left &= left - 1, ++to)
         for (uint c = tid; ctz(left) != to && c < width; c += tgs) rows[to * width + c] = rows[ctz(left) * width + c];
 }
+
+// Final argmax reduction over partial {logit, id} tiles from jet_tgemm_q6_k_argmax_partial.
+// 0 partials JetCandidate[rows][p.vocab], 1 tokens uint[rows], 2 JetSampleParams (p.vocab = partial count).
+// threadgroups = rows, 256 threads.
+kernel void jet_argmax_partials(
+    device const JetCandidate *partials [[buffer(0)]],
+    device uint *tokens [[buffer(1)]],
+    constant JetSampleParams &p [[buffer(2)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tgs [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint nsg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float values[32];
+    threadgroup uint ids[32];
+    device const JetCandidate *in = partials + ulong(row) * p.vocab;
+    float best = -FLT_MAX;
+    uint id = 0xffffffffu;
+    for (uint i = tid; i < p.vocab; i += tgs) {
+        const JetCandidate c = in[i];
+        if (c.logit > best || (c.logit == best && c.id < id)) { best = c.logit; id = c.id; }
+    }
+    const float m = simd_max(best);
+    const uint mid = simd_min(best == m ? id : 0xffffffffu);
+    if (lane == 0) { values[sg] = m; ids[sg] = mid; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float v = values[0];
+        uint w = ids[0];
+        for (uint i = 1; i < nsg; ++i)
+            if (values[i] > v || (values[i] == v && ids[i] < w)) { v = values[i]; w = ids[i]; }
+        tokens[row] = w == 0xffffffffu ? 0u : w;
+    }
+}
+
 #endif

@@ -22,6 +22,7 @@ struct Active {
     prompt_tokens: i64,
     cached: i64,
     completion: i64,
+    decode_passes: i64,
     limit: i64,
     decoding: bool,
     text: Detokenizer,
@@ -238,6 +239,7 @@ impl Scheduler {
             prompt_tokens: n,
             cached: cached,
             completion: 0,
+            decode_passes: 0,
             limit: if wanted < 0 || wanted > room { room } else { wanted },
             decoding: false,
             text: Detokenizer::new(),
@@ -256,6 +258,7 @@ impl Scheduler {
         let mut reason = String::new();
         let mut text = String::new();
         let a = &mut self.active[i];
+        if a.completion > 0 { a.decode_passes += 1; }
         for t in tokens.iter() {
             if a.completion >= a.limit {
                 reason = "length".to_string();
@@ -300,9 +303,9 @@ impl Scheduler {
             a.job.request.id, a.prompt_tokens, a.cached, prompt * 1000.0, fresh / prompt, a.completion, speed
         );
         if let Some(e) = &self.engine {
-            if e.drafting() && e.stats.passes > 0 {
+            if e.drafting() && a.decode_passes > 0 {
                 line.push_str(&format!(
-                    "; {:.2} tokens per pass", 1.0 + e.stats.accepted as f64 / e.stats.passes as f64
+                    "; {:.2} tokens per pass", (a.completion - 1) as f64 / a.decode_passes as f64
                 ));
             }
         }

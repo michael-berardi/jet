@@ -439,6 +439,16 @@ extern "C" {
     #[axiom]
     fn jet_cl_read_f32s(ctx: i64, buf_id: i64, offset: i64, out: &mut Vec<f32>, count: i64) -> i64;
     #[axiom]
+    fn jet_m4_cmd_copy(ctx: i64, src_id: i64, src_off: i64, dst_id: i64, dst_off: i64, len: i64) -> i64;
+    #[axiom]
+    fn jet_m4_cmd_fill(ctx: i64, dst_id: i64, dst_off: i64, len: i64, val: i32) -> i64;
+    #[axiom]
+    fn jet_cl_file_pread_buf(ctx: i64, fd: i64, file_off: i64, buf_id: i64, buf_off: i64, len: i64) -> i64;
+    #[axiom]
+    fn jet_cl_file_pread_batch(ctx: i64, fd: i64, pieces_u64_bytes: &Vec<u8>) -> i64;
+    #[axiom]
+    fn jet_cl_precompile_pipelines(ctx: i64, names_csv: String) -> i64;
+    #[axiom]
     fn jet_cl_convert(
         ctx: i64, src_id: i64, src_offset: i64, src_type: i64, count: i64,
         dst_id: i64, dst_offset: i64, dst_type: i64
@@ -505,4 +515,24 @@ pub fn m4_read_f32s(ctx: i64, buf_id: i64, offset: i64, out: &mut Vec<f32>, coun
 /// Converts `count` elements between ggml types: F32, F16, BF16 or Q8_0 to F32 or BF16.
 pub fn m4_convert(ctx: i64, src_id: i64, src_offset: i64, src_type: i64, count: i64, dst_id: i64, dst_offset: i64, dst_type: i64) -> i64 {
     unsafe { jet_cl_convert(ctx, src_id, src_offset, src_type, count, dst_id, dst_offset, dst_type) }
+}
+
+pub fn m4_cmd_copy(ctx: i64, src_id: i64, src_off: i64, dst_id: i64, dst_off: i64, len: i64) -> i64 {
+    unsafe { jet_m4_cmd_copy(ctx, src_id, src_off, dst_id, dst_off, len) }
+}
+
+pub fn m4_cmd_fill(ctx: i64, dst_id: i64, dst_off: i64, len: i64, val: i32) -> i64 {
+    unsafe { jet_m4_cmd_fill(ctx, dst_id, dst_off, len, val) }
+}
+
+pub fn m4_file_pread_buf(ctx: i64, fd: i64, file_off: i64, buf_id: i64, buf_off: i64, len: i64) -> i64 {
+    unsafe { jet_cl_file_pread_buf(ctx, fd, file_off, buf_id, buf_off, len) }
+}
+
+pub fn m4_file_pread_batch(ctx: i64, fd: i64, pieces_u64_bytes: &Vec<u8>) -> i64 {
+    unsafe { jet_cl_file_pread_batch(ctx, fd, pieces_u64_bytes) }
+}
+
+pub fn m4_precompile_pipelines(ctx: i64, names_csv: &str) -> i64 {
+    unsafe { jet_cl_precompile_pipelines(ctx, names_csv.to_string()) }
 }

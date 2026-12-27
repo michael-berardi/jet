@@ -1,59 +1,59 @@
 # Jet
 
-Run Qwen4-35B-A3B locally on an M5 Mac. The engine and Metal library take 8.1 MB. No Python or Node required.
+Native local LLM inference for M5 Macs at **308 tok/s in Python**, **680 tok/s refactoring Rust**, and **5,392 tok/s prefill** — from an **8.2 MB** install.
 
-**Jet 0.2.0 more than doubled throughput with `repeat_penalty=1.1`.** Greedy decoding went from 75.9 to 174.4 tokens per second on an M5 Max, with identical output.
+**4.5× faster Python** and **9.6× faster code refactoring** than stock llama.cpp. **47% faster Python**, **33% faster Rust**, **2.3× faster startup**, and **39× smaller** than stock Splash. Zero Python, zero Node, zero runtime dependencies.
 
 [Website](https://paretocybernetics.com/projects/jet/) · [Benchmarks](docs/benchmarks.md) · [Architecture](docs/architecture.md) · [Updates](docs/updates.md) · [Releases](https://github.com/michael-berardi/jet/releases) · [Changelog](CHANGELOG.md)
 
-Jet is a native [Clack](https://github.com/michael-berardi/clack) program with its own Metal 4 kernels, built for one model architecture: Qwen4-35B-A3B. It speaks the OpenAI and Anthropic APIs, so the tools you already use connect by changing one URL.
+Jet is a native [Clack](https://github.com/michael-berardi/clack) engine with custom Metal 4 kernels, built specifically for Qwen4-35B-A3B. It speaks both the OpenAI and Anthropic APIs, so existing coding agents and clients connect by changing one URL.
 
 ## Benchmarks
 
-M5 Max, 36 GB · Qwen4-35B-A3B · 32k context · 8 slots · greedy · three-run means. Jet (Dec 27) and Splash (Dec 26) used DFlash2; llama.cpp (Dec 26) ran without a draft. Prompts varied.
+Apple M5 Max, 32-core GPU, 36 GB · Qwen4-35B-A3B · 32k context · 8 slots · greedy · three-run means. Jet and Splash draft with DFlash2; stock llama.cpp runs without a draft.
 
-| Workload | Jet 0.2.0 | Splash 1.9.0 | llama.cpp 1.2.0 |
+| Workload | Jet 0.3.0 | Splash 1.9.0 | llama.cpp 1.2.0 |
 |---|---:|---:|---:|
-| Prose, tok/s | 163.2 | 173.4 | 69.0 |
-| Rust, tok/s | 247.6 | 205.0 | 69.3 |
-| Python, tok/s | 291.1 | 210.0 | 69.0 |
-| Rust refactor, tok/s | 649.9 | 579.0 | 71.1 |
-| Four streams total, tok/s | 352.5 | 364.0 | 154.0 |
-| Eight streams total, tok/s | 476.4 | 556.0 | 207.0 |
-| Prompt (~3.3k), tok/s | 5,191.1 | 4,636.0 | 1,503.0 |
-| Prompt (~6.8k), tok/s | 5,119.2 | 4,579.0 | Context limit |
-| First text, ms | 41.2 | 43.5 | 159.0 |
-| Process to ready, s | 7.3 | 12.0 | 14.0 |
-| Install excluding models, MB | 8.1 | 322.0 | 23.3 |
+| Python, tok/s | **308.0** | 210.0 | 69.0 |
+| Rust, tok/s | **271.9** | 205.0 | 69.3 |
+| Prose, tok/s | 170.7 | **173.4** | 69.0 |
+| Rust refactor, tok/s | **680.1** | 579.0 | 71.1 |
+| Four streams total, tok/s | **390.5** | 364.0 | 154.0 |
+| Eight streams total, tok/s | 517.9 | **556.0** | 207.0 |
+| Prompt (3.3k), tok/s | **5,391.9** | 4,636.0 | 1,503.0 |
+| Prompt (6.8k), tok/s | **5,347.1** | 4,579.0 | Context limit |
+| First text, ms | **40.4** | 43.5 | 159.0 |
+| Startup to ready, s | **5.2** | 12.0 | 14.0 |
+| Install size, MB | **8.2** | 322.0 | 23.3 |
 
-[Full results and conditions](docs/benchmarks.md).
+[Full results, 0.3.0 vs. 0.2.0 gains, and reproduction steps](docs/benchmarks.md).
 
 ## Why Jet
 
-- **Speculation without drift.** A DFlash2 draft tree and n-gram lookup propose tokens; the target model checks every one. Greedy output was bit-identical with drafting on and off in all three release checks.
-- **Fast under load.** Continuous batching runs every active stream in shared GPU passes and reads new prompts between decode steps.
-- **Images included.** Add the Qwen4 vision projector to send images through the same API.
-- **Tool calls and reasoning.** Both stream in the format your client expects.
+- **Exact speculation.** A DFlash2 draft tree and n-gram suffix lookup propose tokens; the target model verifies every one. Greedy output is bit-identical with drafting on and off, including across the 512-token split-K and 2,052-token sparse attention transitions.
+- **Full GPU sampling.** Repetition, frequency, and presence penalties, `min_p`, and pure `top_p` all run on the GPU so standard client presets keep full DFlash2 speed.
+- **Fast under concurrency.** Continuous batching shares Metal 4 passes across active streams with fused MoE routing, fused greedy LM head argmax, and private GPU state snapshots.
+- **Vision, tools, and reasoning.** Add the Qwen4 vision projector for images; tool calls and reasoning stream natively in OpenAI and Anthropic formats.
 
 ## Install
 
-You need an M5 or later Mac with macOS 26.4 or newer.
+Requires an M5 or later Mac with macOS 26.4 or newer.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/michael-berardi/jet/main/install.sh | sh
 ```
 
-The installer checks the release against its published SHA-256 before anything is installed. To build it yourself, see [Contributing](CONTRIBUTING.md).
+The installer verifies the release SHA-256 checksum before installing. To build from source, see [Contributing](CONTRIBUTING.md).
 
 ## Quick start
 
-Point Jet at a Qwen4-35B-A3B GGUF file you have downloaded:
+Point Jet at a local Qwen4-35B-A3B GGUF file:
 
 ```sh
 jet serve -m /path/to/model.gguf --draft-model /path/to/draft.gguf
 ```
 
-Then ask it something:
+Query it with any OpenAI or Anthropic client:
 
 ```sh
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -61,20 +61,20 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   -d '{"messages":[{"role":"user","content":"Explain mmap in two sentences."}],"stream":true}'
 ```
 
-For one answer without a server:
+For a single prompt without a server:
 
 ```sh
 jet run -m /path/to/model.gguf -p "Write a haiku about memory bandwidth."
 ```
 
-Common llama-server flags work unchanged. Run `jet --help` for every option.
+Common `llama-server` flags work unchanged. Run `jet --help` for all options.
 
 ## Privacy
 
-- Prompts, images and answers stay on your Mac. Jet has no telemetry and no account.
-- The server listens only on your own machine unless you change the host.
-- One optional, anonymous update check asks GitHub for the latest release, at most once a day.
-- Turn it off with `JET_NO_UPDATE_CHECK=1`. Details: [PRIVACY.md](PRIVACY.md).
+- Prompts, images, and answers stay on your Mac. Jet has zero telemetry and no account.
+- The server binds to localhost unless you explicitly pass another host.
+- One optional, anonymous update check queries GitHub for the latest release at most once a day.
+- Disable update checks with `JET_NO_UPDATE_CHECK=1`. Details: [PRIVACY.md](PRIVACY.md).
 
 ## License
 

@@ -7,7 +7,7 @@
 const GRAM: usize = 3;
 const LONGEST: usize = 8;
 /// Earlier occurrences of the trailing 3-gram that are compared.
-const RECENT: usize = 16;
+const RECENT: usize = 8;
 const MIN_SLOTS: usize = 256;
 
 /// One request's tokens, indexed by 3-gram. Positions in `table` and `prev` are stored plus one; 0 is none.

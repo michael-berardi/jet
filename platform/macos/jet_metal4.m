@@ -388,9 +388,8 @@ int64_t jet_m4_alloc_buffer(int64_t ctx, uint64_t bytes, int32_t storage_mode) {
                     (unsigned long long)alloc_len, storage_mode);
             return 0;
         }
-        if (storage_mode == 0 && buf.contents) {
-            memset(buf.contents, 0, (size_t)alloc_len);
-        }
+        // macOS newBufferWithLength provides demand-zeroed anonymous VM pages;
+        // avoid touching gigabytes of shared staging/scratch memory synchronously on startup.
 
         pthread_mutex_lock(&c->lock);
         int64_t slot = find_free_buf_slot(c);
@@ -677,8 +676,8 @@ int64_t jet_m4_cmd_flush_continue(int64_t ctx) {
             return -1;
         }
         // Command buffers of a queue may overlap: what follows waits for all that was submitted.
-        [c->encoder barrierAfterQueueStages:MTLStageDispatch
-                               beforeStages:MTLStageDispatch
+        [c->encoder barrierAfterQueueStages:(MTLStageDispatch | MTLStageBlit)
+                               beforeStages:(MTLStageDispatch | MTLStageBlit)
                           visibilityOptions:MTL4VisibilityOptionDevice];
         return 0;
     }
@@ -771,7 +770,7 @@ void jet_m4_cmd_barrier(int64_t ctx) {
     c->unordered = 0;
     __unsafe_unretained id encoder = c->encoder;
     c->call.barrier(encoder, @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
-                    MTLStageDispatch, MTLStageDispatch, MTL4VisibilityOptionDevice);
+                    MTLStageDispatch | MTLStageBlit, MTLStageDispatch | MTLStageBlit, MTL4VisibilityOptionDevice);
 }
 
 void jet_m4_cmd_set_pipeline(int64_t ctx, int64_t pso_id) {
@@ -1096,6 +1095,7 @@ int64_t jet_file_open_ro(const char *path, uint64_t *out_size) {
     if (!path) return -1;
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
+    (void)fcntl(fd, F_RDAHEAD, 1);
     struct stat st;
     if (fstat(fd, &st) != 0) {
         close(fd);
@@ -1551,4 +1551,145 @@ void jet_m4_cmd_dispatch_threads(int64_t ctx,
     __unsafe_unretained id encoder = c->encoder;
     c->call.dispatch_threads(encoder, @selector(dispatchThreads:threadsPerThreadgroup:),
                              MTLSizeMake(grid_x, grid_y, grid_z), MTLSizeMake(tg_x, tg_y, tg_z));
+}
+
+// ---- GPU-side Blit Copy/Fill, Zero-Copy File Pread, and Parallel PSO Precompile ----
+
+int64_t jet_m4_cmd_copy(int64_t ctx, int64_t src_id, int64_t src_off,
+                        int64_t dst_id, int64_t dst_off, int64_t len) {
+    JetM4Context *c = get_ctx(ctx);
+    if (!c || !c->recording || !c->encoder || len <= 0 || src_off < 0 || dst_off < 0) return -1;
+    if (src_id <= 0 || src_id >= JET_MAX_BUFFERS || !c->buffers[src_id].in_use || !c->buffers[src_id].buf) return -1;
+    if (dst_id <= 0 || dst_id >= JET_MAX_BUFFERS || !c->buffers[dst_id].in_use || !c->buffers[dst_id].buf) return -1;
+    if (!in_range((uint64_t)src_off, (uint64_t)len, c->buffers[src_id].length)) return -1;
+    if (!in_range((uint64_t)dst_off, (uint64_t)len, c->buffers[dst_id].length)) return -1;
+    [c->encoder copyFromBuffer:c->buffers[src_id].buf
+                  sourceOffset:(NSUInteger)src_off
+                      toBuffer:c->buffers[dst_id].buf
+             destinationOffset:(NSUInteger)dst_off
+                          size:(NSUInteger)len];
+    c->unordered = c->dispatched = 1;
+    return 0;
+}
+
+int64_t jet_m4_cmd_fill(int64_t ctx, int64_t dst_id, int64_t dst_off, int64_t len, int32_t val) {
+    JetM4Context *c = get_ctx(ctx);
+    if (!c || !c->recording || !c->encoder || len <= 0 || dst_off < 0) return -1;
+    if (dst_id <= 0 || dst_id >= JET_MAX_BUFFERS || !c->buffers[dst_id].in_use || !c->buffers[dst_id].buf) return -1;
+    if (!in_range((uint64_t)dst_off, (uint64_t)len, c->buffers[dst_id].length)) return -1;
+    [c->encoder fillBuffer:c->buffers[dst_id].buf
+                     range:NSMakeRange((NSUInteger)dst_off, (NSUInteger)len)
+                     value:(uint8_t)val];
+    c->unordered = c->dispatched = 1;
+    return 0;
+}
+
+int64_t jet_cl_file_pread_buf(int64_t ctx, int64_t fd, int64_t file_off,
+                              int64_t buf_id, int64_t buf_off, int64_t len) {
+    if (fd < 0 || file_off < 0 || len < 0) return -1;
+    if (len == 0) return 0;
+    uint8_t *dst = buffer_span(ctx, buf_id, buf_off, (uint64_t)len);
+    if (!dst) return -1;
+    int64_t got = jet_file_pread(fd, (uint64_t)file_off, dst, (uint64_t)len);
+    return got == len ? 0 : -1;
+}
+
+int64_t jet_cl_precompile_pipelines(int64_t ctx, ClackString names_csv) {
+    @autoreleasepool {
+        JetM4Context *c = get_ctx(ctx);
+        if (!c || !c->library || !names_csv.data || names_csv.len == 0) return 0;
+        char *copy = (char *)malloc(names_csv.len + 1);
+        if (!copy) return -1;
+        memcpy(copy, names_csv.data, names_csv.len);
+        copy[names_csv.len] = 0;
+
+        const char **list = (const char **)malloc((size_t)JET_MAX_PSOS * sizeof(const char *));
+        if (!list) { free(copy); return -1; }
+        int count = 0;
+        char *p = copy;
+        while (*p && count < JET_MAX_PSOS) {
+            while (*p == 44) p++;
+            if (!*p) break;
+            char *start = p;
+            while (*p && *p != 44) p++;
+            if (*p == 44) *p++ = 0;
+            int dup = 0;
+            pthread_mutex_lock(&c->lock);
+            for (int i = 0; i < c->pso_count; i++) {
+                if (strcmp(c->psos[i].name, start) == 0) { dup = 1; break; }
+            }
+            pthread_mutex_unlock(&c->lock);
+            if (!dup) {
+                for (int i = 0; i < count; i++) {
+                    if (strcmp(list[i], start) == 0) { dup = 1; break; }
+                }
+            }
+            if (!dup) list[count++] = start;
+        }
+        if (count == 0) { free(list); free(copy); return 0; }
+
+        id<MTLComputePipelineState> __strong *compiled =
+            (id<MTLComputePipelineState> __strong *)calloc((size_t)count, sizeof(id<MTLComputePipelineState>));
+        if (!compiled) { free(list); free(copy); return -1; }
+
+        id<MTLDevice> dev = c->device;
+        id<MTLLibrary> lib = c->library;
+        dispatch_apply((size_t)count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) {
+            @autoreleasepool {
+                NSString *ns = [NSString stringWithUTF8String:list[i]];
+                id<MTLFunction> fn = [lib newFunctionWithName:ns];
+                if (!fn) return;
+                NSError *err = nil;
+                id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
+                if (pso) compiled[i] = pso;
+            }
+        });
+
+        pthread_mutex_lock(&c->lock);
+        for (int i = 0; i < count; i++) {
+            if (!compiled[i]) continue;
+            int exists = 0;
+            for (int j = 0; j < c->pso_count; j++) {
+                if (strcmp(c->psos[j].name, list[i]) == 0) { exists = 1; break; }
+            }
+            if (exists || c->pso_count >= JET_MAX_PSOS) continue;
+            int idx = c->pso_count++;
+            strncpy(c->psos[idx].name, list[i], sizeof(c->psos[idx].name) - 1);
+            c->psos[idx].name[sizeof(c->psos[idx].name) - 1] = 0;
+            c->psos[idx].pso = compiled[i];
+            c->psos[idx].in_use = 1;
+        }
+        pthread_mutex_unlock(&c->lock);
+
+        for (int i = 0; i < count; i++) compiled[i] = nil;
+        free(compiled);
+        free(list);
+        free(copy);
+        return 0;
+    }
+}
+
+// Parallel zero-copy pread of N pieces {file_off, buf_id, buf_off, len} (4 x u64 each) via GCD dispatch_apply.
+int64_t jet_cl_file_pread_batch(int64_t ctx, int64_t fd, const ClackVec *pieces_u64_bytes) {
+    if (fd < 0 || !pieces_u64_bytes || (pieces_u64_bytes->len % 32) != 0) return -1;
+    size_t count = pieces_u64_bytes->len / 32;
+    if (count == 0) return 0;
+    if (!pieces_u64_bytes->data) return -1;
+    const uint64_t *recs = (const uint64_t *)pieces_u64_bytes->data;
+    __block int failed = 0;
+    if (count == 1) {
+        return jet_cl_file_pread_buf(ctx, fd, (int64_t)recs[0], (int64_t)recs[1], (int64_t)recs[2], (int64_t)recs[3]);
+    }
+    size_t workers = count < 8 ? count : 8;
+    dispatch_apply(workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
+        for (size_t i = w; i < count; i += workers) {
+            if (__atomic_load_n(&failed, __ATOMIC_RELAXED)) return;
+            const uint64_t *r = recs + i * 4;
+            if (jet_cl_file_pread_buf(ctx, fd, (int64_t)r[0], (int64_t)r[1], (int64_t)r[2], (int64_t)r[3]) != 0) {
+                __atomic_store_n(&failed, 1, __ATOMIC_RELEASE);
+                return;
+            }
+        }
+    });
+    return __atomic_load_n(&failed, __ATOMIC_ACQUIRE) ? -1 : 0;
 }

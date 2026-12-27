@@ -2,6 +2,14 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.3.0] - 2026-12-27
+
+- **Fused Metal 4 decode & draft kernels:** added a K-split fused full-vocab Q6_K LM head + greedy argmax (`jet_tgemm_q6_k_argmax_partial` + `jet_argmax_partials`, eliminating 15–60 MiB of fp32 logits DRAM traffic per greedy decode pass), fused packed Q4_0 draft FFN gate+up+SwiGLU (`jet_dflash_tgate_up_swiglu_q4_0`), coalesced strided draft RMSNorm, raised fused MoE router+route limit (`ROUTER_ROWS` 16 → 64), dropped redundant MoE parameter rebinds, fixed `jet_dflash_ctx_kv_store` threadgroup width (`128 → 32`), skipped final-layer QSA/MoE work on intermediate prefill chunks, and coalesced multi-stream greedy argmax.
+- **Multi-stream speculative tuning:** tuned regime-aware verification (`worth_verifying`) and multi-stream draft block sizing (`8` at 4 streams, `6` at 8 streams) with gated n-gram grafting — lifting 4-stream total throughput +10.8% (`352.5 → 390.5 tok/s`), 8-stream +8.7% (`476.4 → 517.9 tok/s`), Rust +9.8% (`247.6 → 271.9 tok/s`), Python +5.8% (`291.1 → 308.0 tok/s`), prose +4.6% (`163.2 → 170.7 tok/s`), Rust refactor +4.6% (`649.9 → 680.1 tok/s`), and prefill +3.9–4.5% (`5,392 tok/s`).
+- **Private GPU state & inline blit snapshots:** fixed multi-turn prompt snapshots on Private Metal buffers by replacing CPU `m4_copy`/`m4_zero` with inline GPU `copyFromBuffer:`/`fillBuffer:` blits inside the active command buffer (avoiding macOS weight unwiring), added a shared immutable `zero_state` buffer, and moved GPU-only slot, scratch, and draft buffers to `MTLResourceStorageModePrivate`.
+- **29% faster startup (`7.3 s → 5.2 s`):** replaced heap-copying GGUF reads and per-chunk OS thread spawns with zero-copy GCD parallel `pread` + `F_RDAHEAD`, removed eager single-threaded CPU `memset` on demand-zeroed Shared buffers, and added parallel Metal PSO precompilation (dropping 5 unused PSOs).
+- **Correctness & observability:** clamped draft verification windows at the 512-token split-K and 2,052-token sparse QSA transitions (verified by `tests/draft_parity.sh` over 2,112 tokens), and switched request logging to per-request tokens/pass.
+
 ## [0.2.0] - 2026-12-27
 
 - **GPU sampling & full DFlash2 coverage:** moved `min_p`, `repeat_penalty`, `frequency_penalty`, `presence_penalty`, and pure `top_p` (`top_k = 0`) onto the GPU so clients using standard sampling presets keep DFlash2 speculative decoding active instead of falling back to CPU logits reads (1.77× the throughput with `min_p`, 2.06× with `top_k = 0`, and 2.30× with greedy `repeat_penalty=1.1`, from 75.9 to 174.4 tok/s with identical output). See the [version comparison and stock benchmarks](docs/benchmarks.md).
@@ -22,5 +30,6 @@ First release.
 - **Command line:** `jet serve`, `jet run` and `jet inspect`.
 - **Updates:** Update Contract v1, with an anonymous daily check that can be turned off, checksum-verified installs and opt-in automatic updates.
 
+[0.3.0]: https://github.com/michael-berardi/jet/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/michael-berardi/jet/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/michael-berardi/jet/releases/tag/v0.1.0

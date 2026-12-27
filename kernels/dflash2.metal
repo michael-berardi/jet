@@ -845,3 +845,44 @@ kernel void jet_dflash_select_tree(
     }
     counts[batch] = count;
 }
+
+// Fused packed Q4_0 gate and up projections with silu(gate) * up for DFlash2 FFN.
+// 0 params (M rows, N = intermediate, K = hidden, in_stride, row_stride), 1 x bf16 [M][K],
+// 2 packed q4_0 gate, 3 packed q4_0 up, 4 out bf16 [M][N].
+// threadgroups = (ceil(N / 32), ceil(M / 16)), 256 threads (sg 0..3 gate, sg 4..7 up).
+[[max_total_threads_per_threadgroup(256)]] kernel void jet_dflash_tgate_up_swiglu_q4_0(
+    constant JetLinearParams &p [[buffer(0)]],
+    device const bfloat *x [[buffer(1)]],
+    device const uchar *gate [[buffer(2)]],
+    device const uchar *up [[buffer(3)]],
+    device bfloat *out [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]])
+{
+    threadgroup JetSums<16> part[8][32];
+    const uint n0 = group.x * JET_TILE_N, m0 = group.y * 16;
+    if (n0 >= p.N || m0 >= p.M) return;
+    const uint cols = min(JET_TILE_N, p.N - n0), rows = min(16u, p.M - m0);
+    const ulong stride = p.in_stride, record = ulong(p.K / 256) * JetPQ4_0::RECORD;
+    device const bfloat *first = x + m0 * stride;
+    JetSums<16> sums;
+    jet_packed_sums<JetPQ4_0, 16, bfloat>([=](uint m) { return first + m * stride; }, rows,
+                                          (sg < 4 ? gate : up) + ulong(group.x) * record,
+                                          jet_span(p.K / 64, sg % 4, 4) * 2, lane, sums);
+    part[sg][lane] = sums;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg != 0) return;
+    const JetLane at(lane);
+#pragma clang loop unroll(full)
+    for (uint q = 0; q < 4; ++q) {
+        const uint m = at.y + 8 * (q % 2), n = at.x + 16 * (q / 2);
+        if (m >= rows || n >= cols) continue;
+        float4 v[2];
+#pragma clang loop unroll(full)
+        for (uint i = 0; i < 2; ++i)
+            v[i] = float4(bfloat4(part[4 * i][lane].v[q] + part[4 * i + 1][lane].v[q] + part[4 * i + 2][lane].v[q] +
+                                  part[4 * i + 3][lane].v[q]));
+        *(device packed_bfloat4 *)(out + ulong(m0 + m) * p.row_stride + n0 + n) = bfloat4(jet_silu4(v[0]) * v[1]);
+    }
+}
