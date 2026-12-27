@@ -1,8 +1,8 @@
 # Jet
 
-Local LLM inference for Apple silicon at 186 tokens per second: 2.7× stock llama.cpp, from an 8.1 MB install.
+Run Qwen4-35B-A3B locally on an M5 Mac. The engine and Metal library take 8.1 MB. No Python or Node required.
 
-**8.6× faster code refactoring** than stock llama.cpp. **22.5% more 4-way throughput** than stock Splash. **Ready in 6 seconds** with a 14.5 GB model. No Python, no Node, no runtime to manage.
+**Jet 0.2.0 more than doubled throughput with `repeat_penalty=1.1`.** Greedy decoding went from 75.9 to 174.4 tokens per second on an M5 Max, with identical output.
 
 [Website](https://paretocybernetics.com/projects/jet/) · [Benchmarks](docs/benchmarks.md) · [Architecture](docs/architecture.md) · [Updates](docs/updates.md) · [Releases](https://github.com/michael-berardi/jet/releases) · [Changelog](CHANGELOG.md)
 
@@ -10,25 +10,27 @@ Jet is a native [Clack](https://github.com/michael-berardi/clack) program with i
 
 ## Benchmarks
 
-Apple M5 Max, 32-core GPU, 36 GB memory. Same target model, 32,768-token context, 8 slots, greedy decoding, reasoning off:
+On December 27, 2026 we ran Jet 0.2.0 three times on one M5 Max. The Splash and llama.cpp columns reuse the December 26 stock results. These are reference values, not matched speedups: the same Mac, model, 32,768 context setting and eight slots, but the original prompts were not saved. Jet and Splash used DFlash2; llama.cpp ran without a draft.
 
-| Workload | Jet 0.1.0 | Splash 1.9.0 | llama.cpp 1.2.0 |
+| Workload | Jet 0.2.0 | Splash 1.9.0 (saved) | llama.cpp 1.2.0 (saved) |
 |---|---:|---:|---:|
-| Prose, one stream | **186 tok/s** | 173.4 tok/s | 69.0 tok/s |
-| Python, one stream | **239 tok/s** | 210 tok/s | 69.0 tok/s |
-| Code refactor | **611 tok/s** | 579 tok/s | 71.1 tok/s |
-| 4 streams, total | **446 tok/s** | 364 tok/s | 154 tok/s |
-| 8 streams, total | **660 tok/s** | 556 tok/s | 207 tok/s |
-| Prefill, 3,283 tokens | **5,281 tok/s** | 4,636 tok/s | 1,503 tok/s |
-| First token, short prompt | **38.5 ms** | 43.5 ms | 159 ms |
-| Cold start | **6 s** | 12 s | 14 s |
-| Installed size | **8.1 MB** | 322 MB | 23.3 MB |
+| Prose, tok/s | 163.2 | 173.4 | 69.0 |
+| Rust, tok/s | 247.6 | 205.0 | 69.3 |
+| Python, tok/s | 291.1 | 210.0 | 69.0 |
+| Rust refactor, tok/s | 649.9 | 579.0 | 71.1 |
+| Four streams total, tok/s | 352.5 | 364.0 | 154.0 |
+| Eight streams total, tok/s | 476.4 | 556.0 | 207.0 |
+| Prompt (~3.3k), tok/s | 5,191.1 | 4,636.0 | 1,503.0 |
+| Prompt (~6.8k), tok/s | 5,119.2 | 4,579.0 | Context limit |
+| First text, ms | 41.2 | 43.5 | 159.0 |
+| Process to ready, s | 7.3 | 12.0 | 14.0 |
+| Install excluding models, MB | 8.1 | 322.0 | 23.3 |
 
-Stock releases; each figure is the mean of three alternating rounds with fresh prompts. Jet and Splash draft with DFlash2; stock llama.cpp has no DFlash2 support and runs without a draft. [Full results and conditions](docs/benchmarks.md).
+The Rust rename repeats much of its input, so it benefits from lookup. For new text, see prose. The 2.3× gain above comes from a separate, matched version test with two slots. [Full results and conditions](docs/benchmarks.md).
 
 ## Why Jet
 
-- **Speculation without drift.** A DFlash2 draft tree and n-gram lookup propose tokens; the target model checks every one. Greedy output was bit-identical with drafting on and off in all 5 quality checks.
+- **Speculation without drift.** A DFlash2 draft tree and n-gram lookup propose tokens; the target model checks every one. Greedy output was bit-identical with drafting on and off in all three release checks.
 - **Fast under load.** Continuous batching runs every active stream in shared GPU passes and reads new prompts between decode steps.
 - **Images included.** Add the Qwen4 vision projector to send images through the same API.
 - **Tool calls and reasoning.** Both stream in the format your client expects.

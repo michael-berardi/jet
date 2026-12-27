@@ -40,6 +40,7 @@ build/jet run -m /path/to/model.gguf -p "Hello"
 - `make all && make test` passes. Add a test for each fixed bug or new behavior.
 - Drafting must never change greedy output. For changes to kernels, drafting or the scheduler, compare a run with and without `--no-draft` and say which model you used.
 - For performance changes, give before and after numbers from the same machine, model and prompts. See [docs/benchmarks.md](docs/benchmarks.md).
+- Before publishing a release with a material performance change, rerun Jet using the published protocol and reuse pinned stock results. Only rerun a baseline when its selected version or test conditions change, or the measurement is invalid. Label the version and date of any saved baseline. If prompts or timing definitions differ, report reference values rather than a matched speedup. Publish the prompts, raw timings and conditions, then update the README, benchmark notes, changelog, release notes and public benchmark pages together. Keep same-machine version gains separate from cross-engine comparisons.
 - Update the docs and `CHANGELOG.md` when users will notice the change.
 
 Contributions are accepted under the [Apache License 2.0](LICENSE). Report security problems as described in [SECURITY.md](SECURITY.md).
