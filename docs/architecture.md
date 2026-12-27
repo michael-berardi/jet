@@ -72,6 +72,8 @@ Every slot has the full context length. State at the end of a prompt is kept, so
 | `POST /v1/chat/completions` | OpenAI chat |
 | `POST /v1/completions` | OpenAI text completion |
 | `POST /v1/messages` | Anthropic Messages |
+| `POST /v1/messages/count_tokens` | Anthropic token counting |
+| `POST /tokenize` | Raw prompt token counting |
 | `GET /v1/models` | Served model names |
 | `GET /health` | 200 when the model is loaded, 503 before |
 

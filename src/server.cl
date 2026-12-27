@@ -33,6 +33,8 @@ extern "C" {
 struct Client {
     tcp: TcpStream,
     cors: String,
+    keep_alive: bool,
+    buf: Vec<u8>,
 }
 
 impl Client {
@@ -84,6 +86,8 @@ pub struct GenerationRequest {
     pub sampling: SamplingParams,
     /// -1 means up to the context size.
     pub max_tokens: i64,
+    /// When true, the scheduler only tokenizes the prompt and reports `prompt_tokens`.
+    pub count_only: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -191,15 +195,19 @@ fn send(s: &mut Client, text: &str) -> bool {
 
 fn respond(s: &mut Client, status: i64, body: &Value) {
     let b = body.to_string();
+    let conn = if s.keep_alive { "keep-alive" } else { "close" };
     let head = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}Connection: {}\r\n\r\n",
         status,
         reason(status),
         b.len(),
-        s.cors
+        s.cors,
+        conn
     );
     // A client that has gone away needs no answer.
-    let _ = send(s, &format!("{}{}", head, b));
+    if !send(s, &format!("{}{}", head, b)) {
+        s.keep_alive = false;
+    }
 }
 
 fn error_body(api: Api, status: i64, message: &str) -> Value {
@@ -211,31 +219,48 @@ fn error_body(api: Api, status: i64, message: &str) -> Value {
     }
 }
 
-fn read_request(s: &mut Client) -> Result<HttpRequest, HttpError> {
-    let mut data: Vec<u8> = Vec::new();
+fn read_request(s: &mut Client, idle_eof: bool) -> Result<Option<HttpRequest>, HttpError> {
+    let mut data: Vec<u8> = std::mem::take(&mut s.buf);
     let mut chunk = vec![0u8; 16384];
     let mut head_end: usize = 0;
-    while head_end == 0 {
-        let n = match s.tcp.read(&mut chunk) {
-            Ok(n) => n,
-            Err(e) => return Err(bad(&format!("could not read the request: {}", e))),
-        };
-        if n == 0 {
-            return Err(bad("connection closed before the request ended"));
-        }
-        let from = if data.len() > 3 { data.len() - 3 } else { 0 };
-        data.extend_from_slice(&chunk[..n]);
-        let mut i = from;
-        while i + 3 < data.len() {
-            if data[i] == b'\r' && data[i + 1] == b'\n' && data[i + 2] == b'\r' && data[i + 3] == b'\n' {
-                head_end = i + 4;
+    let mut scan_from: usize = 0;
+    loop {
+        if data.len() >= 4 {
+            let mut i = scan_from;
+            while i + 3 < data.len() {
+                if data[i] == b'\r' && data[i + 1] == b'\n' && data[i + 2] == b'\r' && data[i + 3] == b'\n' {
+                    head_end = i + 4;
+                    break;
+                }
+                i += 1;
+            }
+            if head_end > 0 {
+                if head_end > MAX_HEAD {
+                    return Err(fail(431, "request headers are too large"));
+                }
                 break;
             }
-            i += 1;
+            scan_from = data.len() - 3;
         }
-        if data.len() > MAX_HEAD && head_end == 0 {
+        if data.len() > MAX_HEAD {
             return Err(fail(431, "request headers are too large"));
         }
+        let n = match s.tcp.read(&mut chunk) {
+            Ok(n) => n,
+            Err(e) => {
+                if idle_eof && data.is_empty() {
+                    return Ok(None);
+                }
+                return Err(bad(&format!("could not read the request: {}", e)));
+            }
+        };
+        if n == 0 {
+            if idle_eof && data.is_empty() {
+                return Ok(None);
+            }
+            return Err(bad("connection closed before the request ended"));
+        }
+        data.extend_from_slice(&chunk[..n]);
     }
     let head = String::from_utf8_lossy(&data[..head_end]).to_string();
     s.cors = cors_for(&head);
@@ -244,17 +269,24 @@ fn read_request(s: &mut Client) -> Result<HttpRequest, HttpError> {
     let mut words = first.split(' ');
     let method = words.next().unwrap_or("").to_string();
     let target = words.next().unwrap_or("").to_string();
+    let _version = words.next().unwrap_or("HTTP/1.1");
     let path = match target.split_once('?') {
         Some((p, _)) => p.to_string(),
         None => target.clone(),
     };
     let mut length: usize = 0;
+    let mut has_length = false;
     let mut expect = false;
+    let mut keep_alive = false;
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
             let name = name.trim().to_lowercase();
             let value = value.trim();
             if name == "content-length" {
+                if has_length {
+                    return Err(bad("duplicate Content-Length"));
+                }
+                has_length = true;
                 length = match value.parse::<i64>() {
                     Ok(v) if v >= 0 => v as usize,
                     _ => return Err(bad("bad Content-Length")),
@@ -263,9 +295,17 @@ fn read_request(s: &mut Client) -> Result<HttpRequest, HttpError> {
                 return Err(fail(411, "send the body with Content-Length"));
             } else if name == "expect" && value.to_lowercase() == "100-continue" {
                 expect = true;
+            } else if name == "connection" {
+                let lower = value.to_lowercase();
+                if lower.contains("close") {
+                    keep_alive = false;
+                } else if lower.contains("keep-alive") {
+                    keep_alive = true;
+                }
             }
         }
     }
+    s.keep_alive = keep_alive;
     if length > MAX_BODY {
         return Err(fail(413, "request body is larger than 64 MiB"));
     }
@@ -284,9 +324,10 @@ fn read_request(s: &mut Client) -> Result<HttpRequest, HttpError> {
         body.extend_from_slice(&chunk[..n]);
     }
     if body.len() > length {
-        body = body[..length].to_vec();
+        s.buf = body[length..].to_vec();
+        body.truncate(length);
     }
-    Ok(HttpRequest { method: method, path: path, body: body })
+    Ok(Some(HttpRequest { method: method, path: path, body: body }))
 }
 
 fn number(v: &Value, key: &str, default: f64, min: f64, max: f64) -> Result<f64, HttpError> {
@@ -316,6 +357,8 @@ fn sampling_of(v: &Value, serial: i64) -> Result<SamplingParams, HttpError> {
         top_p: number(v, "top_p", d.top_p, 0.0, 1.0)?,
         min_p: number(v, "min_p", d.min_p, 0.0, 1.0)?,
         repeat_penalty: number(v, penalty_key, d.repeat_penalty, 0.01, 10.0)?,
+        frequency_penalty: number(v, "frequency_penalty", d.frequency_penalty, -2.0, 2.0)?,
+        presence_penalty: number(v, "presence_penalty", d.presence_penalty, -2.0, 2.0)?,
         repeat_last_n: number(v, "repeat_last_n", d.repeat_last_n as f64, -1.0, 1000000.0)? as i64,
         seed: seed,
     })
@@ -609,6 +652,7 @@ fn prepare(state: &State, api: Api, body: &Value) -> Result<(GenerationRequest, 
         images: images,
         sampling: sampling,
         max_tokens: max_tokens,
+        count_only: false,
     };
     let options = Options {
         api: api,
@@ -704,6 +748,7 @@ impl Writer {
         if !self.stream {
             return;
         }
+        s.keep_alive = false;
         let head = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{}Connection: close\r\n\r\n",
             s.cors
@@ -911,6 +956,7 @@ fn generate(state: &State, s: &mut Client, api: Api, body: &Value) {
         }
         if !w.alive {
             cancel.store(true, Ordering::SeqCst);
+            s.keep_alive = false;
             return;
         }
         let next = match first.take() {
@@ -981,14 +1027,53 @@ fn generate(state: &State, s: &mut Client, api: Api, body: &Value) {
     w.finish(s, "stop", &matched, &usage, options.include_usage);
 }
 
+fn count_tokens(state: &State, s: &mut Client, api: Api, req: GenerationRequest) {
+    if !state.ready.load(Ordering::SeqCst) {
+        respond(s, 503, &error_body(api, 503, "the model is still loading"));
+        return;
+    }
+    let (tx, rx) = mpsc::channel::<GenerationEvent>();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let job = Job { request: req, events: tx, cancel: cancel.clone() };
+    let sent = match state.jobs.lock() {
+        Ok(guard) => guard.send(job).is_ok(),
+        Err(_) => false,
+    };
+    if !sent {
+        respond(s, 503, &error_body(api, 503, "the engine is not running"));
+        return;
+    }
+    match rx.recv_timeout(Duration::from_secs(30)) {
+        Ok(GenerationEvent::Done(_, usage)) => {
+            if api == Api::Messages {
+                respond(s, 200, &json!({"input_tokens": usage.prompt_tokens}));
+            } else {
+                respond(s, 200, &json!({"count": usage.prompt_tokens}));
+            }
+        }
+        Ok(GenerationEvent::Error(e)) => {
+            let status = engine_status(&e);
+            respond(s, status, &error_body(api, status, &e));
+        }
+        _ => {
+            cancel.store(true, Ordering::SeqCst);
+            respond(s, 500, &error_body(api, 500, "token count failed"));
+        }
+    }
+}
+
 /// Answers a browser's CORS check. A `*` in the headers does not cover `Authorization`, so it is named.
 fn preflight(s: &mut Client) {
+    let conn = if s.keep_alive { "keep-alive" } else { "close" };
     let answer = format!(
-        "HTTP/1.1 204 {}\r\n{}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, *\r\nAccess-Control-Max-Age: 86400\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 204 {}\r\n{}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, *\r\nAccess-Control-Max-Age: 86400\r\nContent-Length: 0\r\nConnection: {}\r\n\r\n",
         reason(204),
-        s.cors
+        s.cors,
+        conn
     );
-    let _ = send(s, &answer);
+    if !send(s, &answer) {
+        s.keep_alive = false;
+    }
 }
 
 fn route(state: &State, s: &mut Client, req: &HttpRequest) {
@@ -1015,6 +1100,44 @@ fn route(state: &State, s: &mut Client, req: &HttpRequest) {
         return;
     }
     match (req.method.as_str(), req.path.as_str()) {
+        ("POST", "/v1/messages/count_tokens") => {
+            let text = String::from_utf8_lossy(&req.body).to_string();
+            let body = match serde_json::from_str::<Value>(&text) {
+                Ok(v) => v,
+                Err(e) => { respond(s, 400, &error_body(Api::Messages, 400, &format!("body is not JSON: {}", e))); return; }
+            };
+            match prepare(state, Api::Messages, &body) {
+                Ok((mut gen_req, _)) => {
+                    gen_req.count_only = true;
+                    count_tokens(state, s, Api::Messages, gen_req);
+                }
+                Err(e) => respond(s, e.status, &error_body(Api::Messages, e.status, &e.message)),
+            }
+        }
+        ("POST", "/tokenize") | ("POST", "/v1/tokenize") => {
+            let text = String::from_utf8_lossy(&req.body).to_string();
+            let body = match serde_json::from_str::<Value>(&text) {
+                Ok(v) => v,
+                Err(e) => { respond(s, 400, &error_body(Api::Chat, 400, &format!("body is not JSON: {}", e))); return; }
+            };
+            let content = match body["content"].as_str().or(body["text"].as_str()) {
+                Some(t) => t.to_string(),
+                None => { respond(s, 400, &error_body(Api::Chat, 400, "'content' must be text")); return; }
+            };
+            if content.len() > MAX_PROMPT {
+                respond(s, 400, &error_body(Api::Chat, 400, "'content' is too large"));
+                return;
+            }
+            let gen_req = GenerationRequest {
+                id: format!("tok-{}", state.serial.fetch_add(1, Ordering::SeqCst)),
+                prompt: vec![Segment { text: content, special: true }],
+                images: Vec::new(),
+                sampling: SamplingParams::default(),
+                max_tokens: 0,
+                count_only: true,
+            };
+            count_tokens(state, s, Api::Chat, gen_req);
+        }
         ("GET", "/health") | ("GET", "/v1/health") => {
             if state.ready.load(Ordering::SeqCst) {
                 respond(s, 200, &json!({"status": "ok"}));
@@ -1037,11 +1160,29 @@ fn handle(state: &State, mut s: Client) {
     if let Err(e) = s.tcp.set_nodelay(true) {
         eprintln!("jet: cannot set TCP_NODELAY: {}", e);
     }
-    let _ = s.tcp.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = s.tcp.set_write_timeout(Some(Duration::from_secs(60)));
-    match read_request(&mut s) {
-        Ok(req) => route(state, &mut s, &req),
-        Err(e) => respond(&mut s, e.status, &error_body(Api::Chat, e.status, &e.message)),
+    let mut handled: usize = 0;
+    loop {
+        let timeout = if handled == 0 { Duration::from_secs(60) } else { Duration::from_secs(30) };
+        let _ = s.tcp.set_read_timeout(Some(timeout));
+        match read_request(&mut s, handled > 0) {
+            Ok(Some(req)) => {
+                if handled + 1 >= 256 {
+                    s.keep_alive = false;
+                }
+                route(state, &mut s, &req);
+                handled += 1;
+                if !s.keep_alive {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                s.keep_alive = false;
+                respond(&mut s, e.status, &error_body(Api::Chat, e.status, &e.message));
+                break;
+            }
+        }
     }
 }
 
@@ -1069,7 +1210,7 @@ pub fn serve(listener: TcpListener, cfg: JetConfig, jobs: mpsc::Sender<Job>, rea
     });
     for conn in listener.incoming() {
         let mut s = match conn {
-            Ok(tcp) => Client { tcp: tcp, cors: cors_for("") },
+            Ok(tcp) => Client { tcp: tcp, cors: cors_for(""), keep_alive: false, buf: Vec::new() },
             Err(e) => {
                 eprintln!("jet: accept failed: {}", e);
                 std::thread::sleep(Duration::from_millis(50));

@@ -170,6 +170,7 @@ inline void jet_qsa_indexer_entry(
     device const int *positions,
     device const int *block_positions,
     device bfloat *idx_q,
+    device const bfloat *prev_history,
     device bfloat *history,
     device bfloat *block_keys,
     JetQsaParams p,
@@ -179,11 +180,24 @@ inline void jet_qsa_indexer_entry(
     uint nsg)
 {
     const bool query = group < p.rows;
-    const uint block = p.pos_start / 4 + (query ? 0 : group - p.rows);
-    const int3 pos = query ? jet_pos3(positions, group) : jet_pos3(block_positions, group - p.rows);
+    const uint own = p.pos_start / 4, base = own * 4, tail = p.pos_start & 3u;
+    const uint block = own + (query ? 0 : group - p.rows);
     device const bfloat4 *raw = (device const bfloat4 *)ik + lane;
-    device bfloat4 *past = (device bfloat4 *)history + ulong(p.slot_id) * p.max_ctx * 32 + lane;
-    if (query && sg == 0) past[ulong(p.pos_start + group) * 32] = raw[ulong(group) * 32];
+    device const bfloat4 *prev = (device const bfloat4 *)prev_history + lane;
+    device bfloat4 *past = (device bfloat4 *)history + lane;
+    if (query && sg == 0) {
+        if (p.rows <= 16u) {
+            if (group == 0) {
+                for (uint k = 0; k < tail; ++k) past[ulong(k) * 32] = prev[ulong(k) * 32];
+            }
+            past[ulong(tail + group) * 32] = raw[ulong(group) * 32];
+        } else if (group == 0) {
+            const uint end_pos = p.pos_start + p.rows, new_own = end_pos & ~3u, new_tail = end_pos & 3u;
+            for (uint k = 0; k < new_tail; ++k) past[ulong(k) * 32] = raw[ulong(new_own + k - p.pos_start) * 32];
+        }
+    }
+    if (query && !p.sparse_on) return;
+    const int3 pos = query ? jet_pos3(positions, group) : jet_pos3(block_positions, group - p.rows);
     float4 c, s;
     jet_qsa_rotary((lane & 7) * 4, pos, p.rope_theta, c, s);
     for (uint h = sg; h < (query ? p.idx_heads : 1); h += nsg) {
@@ -193,7 +207,7 @@ inline void jet_qsa_indexer_entry(
         } else {
             for (uint t = 0; t < 4; ++t) {
                 const uint at = block * 4 + t;
-                x += float4(at < p.pos_start ? past[ulong(at) * 32] : raw[ulong(at - p.pos_start) * 32]);
+                x += float4(at < p.pos_start ? prev[ulong(at - base) * 32] : raw[ulong(at - p.pos_start) * 32]);
             }
             x *= 0.25f;
         }
@@ -210,15 +224,16 @@ kernel void jet_qsa_indexer_prep_pool(
     device const int *positions [[buffer(4)]],
     device const int *block_positions [[buffer(5)]],
     device bfloat *idx_q [[buffer(6)]],
-    device bfloat *history [[buffer(7)]],
-    device bfloat *block_keys [[buffer(8)]],
-    constant JetQsaParams &p [[buffer(9)]],
+    device const bfloat *prev_history [[buffer(7)]],
+    device bfloat *history [[buffer(8)]],
+    device bfloat *block_keys [[buffer(9)]],
+    constant JetQsaParams &p [[buffer(10)]],
     uint group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint nsg [[simdgroups_per_threadgroup]])
 {
-    jet_qsa_indexer_entry(iq, ik, qnorm, knorm, positions, block_positions, idx_q, history, block_keys, p,
+    jet_qsa_indexer_entry(iq, ik, qnorm, knorm, positions, block_positions, idx_q, prev_history, history, block_keys, p,
                           group, lane, sg, nsg);
 }
 
@@ -775,6 +790,7 @@ struct JetQsaLane {
     device void *keys, *values;
     device float *key_scale, *value_scale;
     device uchar *key_block_scale, *value_block_scale;
+    device const bfloat *index_prev;
     device bfloat *index_history, *index_blocks;
 };
 inline JetQsaParams jet_qsa_lane_params(JetQsaParams p, constant JetQsaLane &l) {
@@ -852,8 +868,8 @@ kernel void jet_qsa_indexer_prep_lanes(
     const JetQsaParams p = jet_qsa_lane_params(params, l);
     const ulong at = l.row, q = at * p.idx_heads * p.idx_dim;
     jet_qsa_indexer_entry(iq + q, ik + at * p.idx_dim, qnorm, knorm, positions + at * 3,
-                          block_positions + ulong(l.block_row) * 3, idx_q + q, l.index_history, l.index_blocks, p,
-                          row, lane, sg, nsg);
+                          block_positions + ulong(l.block_row) * 3, idx_q + q, l.index_prev, l.index_history,
+                          l.index_blocks, p, row, lane, sg, nsg);
 }
 
 // jet_qsa_indexer_select for the lanes with sparse_on: 0 and 2 to 4 as there, 1 lanes.
@@ -896,8 +912,9 @@ kernel void jet_qsa_indexer_select_lanes_t(
         for (uint i = sg; i < min(complete - own, 4u); i += nsg) {
             const uint first = (own + i) * 4;
             float4 sum = 0.0f, c, s;
+            const uint base = own * 4;
             for (uint t = 0; t < 4; ++t)
-                sum += float4(((device const bfloat4 *)l.index_history)[ulong(path.slot(first + t)) * 32 + lane]);
+                sum += float4(((device const bfloat4 *)l.index_history)[ulong(path.slot(first + t) - base) * 32 + lane]);
             const int3 pos = first < p.pos_start ? jet_pos3(block_positions, l.block_row)
                                                  : jet_pos3(positions, at + path.slot(first) - p.pos_start);
             jet_qsa_rotary((lane & 7) * 4, pos, p.rope_theta, c, s);
@@ -1029,14 +1046,18 @@ struct JetIndexNorm { device const float4 *weights; };
         if (!l.index_history) return;
         device bfloat4 *raw = (device bfloat4 *)l.index_history + lane;
         const JetQsaPath path = {start, rows};
-        // Read before anything moves; a block at most starts three entries before the pass.
+        // Read before anything moves; index_history holds [own*4 .. start+rows-1] in 19 slots.
         float4 sums[4];
-        const uint own = start / 4, blocks = (start + n) / 4 - own;
+        const uint own = start / 4, base = own * 4, tail = start & 3u, blocks = (start + n) / 4 - own;
         for (uint b = 0; b < blocks; ++b) {
             sums[b] = 0.0f;
-            for (uint t = 0; t < 4; ++t) sums[b] += float4(raw[ulong(path.slot((own + b) * 4 + t)) * 32]);
+            for (uint t = 0; t < 4; ++t) sums[b] += float4(raw[ulong(path.slot((own + b) * 4 + t) - base) * 32]);
         }
-        compact((device bfloat4 *)l.index_history, 32);
+        if (moves) {
+            uint left = rows;
+            for (uint i = 0; i < n; ++i, left &= left - 1)
+                raw[ulong(tail + i) * 32] = raw[ulong(tail + ctz(left)) * 32];
+        }
         device const float4 *weight = knorms[group.y / p.rows].weights;
         for (uint b = 0; b < blocks; ++b) {
             float4 c, s;

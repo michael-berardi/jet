@@ -7,7 +7,7 @@
 const GRAM: usize = 3;
 const LONGEST: usize = 8;
 /// Earlier occurrences of the trailing 3-gram that are compared.
-const RECENT: usize = 4;
+const RECENT: usize = 16;
 const MIN_SLOTS: usize = 256;
 
 /// One request's tokens, indexed by 3-gram. Positions in `table` and `prev` are stored plus one; 0 is none.
@@ -139,17 +139,26 @@ impl LookupIndex {
 
     /// What `propose` would give after `push(next)`, without changing the index.
     pub fn propose_with_next(&self, next: i64, max_len: usize) -> Vec<i64> {
+        self.propose_with_next_match(next, max_len).0
+    }
+
+    /// Like `propose_with_next`, also returning the matched suffix length (0 when none matched).
+    pub fn propose_with_next_match(&self, next: i64, max_len: usize) -> (Vec<i64>, usize) {
         let n = self.tokens.len();
         if n + 1 < GRAM {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let at = self.slot_of(self.tokens[n - 2], self.tokens[n - 1], next);
-        self.follow(self.table[at], n + 1, next, max_len)
+        self.follow_match(self.table[at], n + 1, next, max_len)
+    }
+
+    fn follow(&self, head: u32, n: usize, last: i64, max_len: usize) -> Vec<i64> {
+        self.follow_match(head, n, last, max_len).0
     }
 
     /// The proposals for a sequence of `n` tokens that ends with `last`, the ones before it being the first of `tokens`.
     /// `head` is the latest earlier occurrence of its last 3-gram, as `table` has it.
-    fn follow(&self, head: u32, n: usize, last: i64, max_len: usize) -> Vec<i64> {
+    fn follow_match(&self, head: u32, n: usize, last: i64, max_len: usize) -> (Vec<i64>, usize) {
         let end = n - 1;
         let mut next = head as usize;
         let mut best: usize = 0;
@@ -173,7 +182,7 @@ impl LookupIndex {
             next = self.prev[p] as usize;
         }
         if best_len == 0 {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let from = best + 1;
         let to = from + max_len.min(n - from);
@@ -181,7 +190,7 @@ impl LookupIndex {
         if to == n && to > from {
             out.push(last);
         }
-        out
+        (out, best_len)
     }
 }
 
@@ -201,6 +210,76 @@ pub fn graft(proposals: &mut Vec<i64>, parents: &mut Vec<i64>, chain: &Vec<i64>,
                 parent = proposals.len() as i64;
             }
         }
+    }
+}
+
+/// Like `graft`, but when the tree is already at `most` proposals and a chain token has higher calibrated
+/// probability than the weakest leaf in the tree, evicts that leaf (keeping parents before children) so
+/// strong n-gram matches are not starved by low-probability draft leaves.
+pub fn graft_priority(
+    proposals: &mut Vec<i64>,
+    parents: &mut Vec<i64>,
+    odds: &mut Vec<f64>,
+    chain: &Vec<i64>,
+    base_prob: f64,
+    decay: f64,
+    most: usize,
+) {
+    while odds.len() < proposals.len() {
+        odds.push(0.0);
+    }
+    let mut parent: i64 = 0;
+    let mut prob = base_prob;
+    for token in chain.iter() {
+        match (0..proposals.len()).find(|i| parents[*i] == parent && proposals[*i] == *token) {
+            Some(i) => {
+                if prob > odds[i] {
+                    odds[i] = prob;
+                }
+                parent = i as i64 + 1;
+            }
+            None => {
+                if proposals.len() >= most {
+                    let n = proposals.len();
+                    let mut has_child = vec![false; n];
+                    for p in parents.iter() {
+                        if *p > 0 && (*p as usize) <= n {
+                            has_child[*p as usize - 1] = true;
+                        }
+                    }
+                    let mut victim: Option<usize> = None;
+                    let mut worst = prob;
+                    for i in 0..n {
+                        if !has_child[i] && (i as i64 + 1) != parent && odds[i] < worst {
+                            worst = odds[i];
+                            victim = Some(i);
+                        }
+                    }
+                    match victim {
+                        Some(v) => {
+                            let removed_id = v as i64 + 1;
+                            proposals.remove(v);
+                            parents.remove(v);
+                            odds.remove(v);
+                            for p in parents.iter_mut() {
+                                if *p > removed_id {
+                                    *p -= 1;
+                                }
+                            }
+                            if parent > removed_id {
+                                parent -= 1;
+                            }
+                        }
+                        None => return,
+                    }
+                }
+                proposals.push(*token);
+                parents.push(parent);
+                odds.push(prob);
+                parent = proposals.len() as i64;
+            }
+        }
+        prob *= decay;
     }
 }
 

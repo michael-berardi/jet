@@ -8,6 +8,8 @@ pub struct SamplingParams {
     pub top_p: f64,
     pub min_p: f64,
     pub repeat_penalty: f64,
+    pub frequency_penalty: f64,
+    pub presence_penalty: f64,
     pub repeat_last_n: i64,
     pub seed: u64,
 }
@@ -20,9 +22,19 @@ impl Default for SamplingParams {
             top_p: 0.95,
             min_p: 0.0,
             repeat_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
             repeat_last_n: 64,
             seed: 1,
         }
+    }
+}
+
+impl SamplingParams {
+    pub fn has_penalties(&self) -> bool {
+        (self.repeat_penalty != 1.0 && self.repeat_penalty > 0.0)
+            || self.frequency_penalty != 0.0
+            || self.presence_penalty != 0.0
     }
 }
 
@@ -103,12 +115,17 @@ impl Sampler {
     pub fn sample(&mut self, logits: &[f32], recent: &[i64]) -> i64 {
         let n = logits.len();
         let penalty = self.params.repeat_penalty;
-        let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
-        if penalty != 1.0 && penalty > 0.0 {
+        let freq = self.params.frequency_penalty;
+        let pres = self.params.presence_penalty;
+        let has_rp = penalty != 1.0 && penalty > 0.0;
+        let has_fp = freq != 0.0 || pres != 0.0;
+        let mut counts: std::collections::HashMap<i64, i64> = std::collections::HashMap::new();
+        if has_rp || has_fp {
             let window = if self.params.repeat_last_n < 0 { recent.len() } else { self.params.repeat_last_n as usize };
             let from = if recent.len() > window { recent.len() - window } else { 0 };
             for i in from..recent.len() {
-                seen.insert(recent[i]);
+                let c = counts.get(&recent[i]).copied().unwrap_or(0);
+                counts.insert(recent[i], c + 1);
             }
         }
         let greedy = self.params.temperature <= 0.0;
@@ -123,8 +140,13 @@ impl Sampler {
         let mut heap: Vec<(f64, i64)> = Vec::new();
         for i in 0..n {
             let mut v = logits[i] as f64;
-            if !seen.is_empty() && seen.contains(&(i as i64)) {
-                v = if v > 0.0 { v / penalty } else { v * penalty };
+            if let Some(&cnt) = counts.get(&(i as i64)) {
+                if has_rp {
+                    v = if v > 0.0 { v / penalty } else { v * penalty };
+                }
+                if has_fp {
+                    v -= freq * (cnt as f64) + pres;
+                }
             }
             if heap.len() < k {
                 heap.push((v, i as i64));

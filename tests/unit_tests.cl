@@ -386,6 +386,11 @@ fn start(ready: bool) -> (SocketAddr, Arc<AtomicBool>) {
                 }
                 continue;
             }
+            if job.request.count_only {
+                let usage = Usage { prompt_tokens: prompt.len() as i64, completion_tokens: 0, cached_tokens: 0 };
+                let _ = job.events.send(GenerationEvent::Done("stop".to_string(), usage));
+                continue;
+            }
             let _ = job.events.send(GenerationEvent::Text("hello".to_string()));
             let usage = Usage { prompt_tokens: 3, completion_tokens: 1, cached_tokens: 0 };
             let _ = job.events.send(GenerationEvent::Done("stop".to_string(), usage));
@@ -787,4 +792,57 @@ fn update_is_neutral() {
         assert!(!source.contains(private), "{}", private);
     }
     assert!(update::repository().unwrap().ends_with("/jet"));
+}
+
+
+#[test]
+fn frequency_and_presence_penalties_adjust_logits() {
+    let logits = [5.0_f32, 4.5, 4.2, 1.0];
+    let mut p = params(0.0, 20, 1.0, 0.0);
+    p.frequency_penalty = 0.6;
+    p.presence_penalty = 0.5;
+    let mut s = Sampler::new(p);
+    assert_eq!(s.sample(&logits, &[0, 1, 0]), 2);
+}
+
+#[test]
+fn lookup_graft_priority_preempts_weak_leaves() {
+    let mut proposals: Vec<i64> = vec![10, 11, 20, 30];
+    let mut parents: Vec<i64> = vec![0, 1, 0, 0];
+    let mut odds: Vec<f64> = vec![0.9, 0.2, 0.15, 0.10];
+    lookup::graft_priority(&mut proposals, &mut parents, &mut odds, &vec![10, 99, 100], 0.88, 0.96, 4);
+    assert_eq!(proposals.len(), 4);
+    assert!(proposals.contains(&10) && proposals.contains(&99) && proposals.contains(&100));
+    assert!(!proposals.contains(&30) && !proposals.contains(&20));
+    assert!(parents.iter().enumerate().all(|(i, p)| *p <= i as i64));
+    let i10 = proposals.iter().position(|x| *x == 10).unwrap();
+    let i99 = proposals.iter().position(|x| *x == 99).unwrap();
+    let i100 = proposals.iter().position(|x| *x == 100).unwrap();
+    assert_eq!(parents[i10], 0);
+    assert_eq!(parents[i99], i10 as i64 + 1);
+    assert_eq!(parents[i100], i99 as i64 + 1);
+}
+
+#[test]
+fn http_count_tokens_and_keep_alive() {
+    let (at, _) = start(true);
+    let a = call(at, "POST", "/v1/messages/count_tokens", r#"{"model":"qwen4","messages":[{"role":"user","content":"hello world"}]}"#);
+    assert!(a.starts_with("HTTP/1.1 200 "), "{}", a);
+    let v: Value = serde_json::from_str(a.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert!(v["input_tokens"].as_i64().unwrap_or(0) > 0, "{}", a);
+
+    let a = call(at, "POST", "/tokenize", r#"{"content":"hello"}"#);
+    assert!(a.starts_with("HTTP/1.1 200 "), "{}", a);
+    let v: Value = serde_json::from_str(a.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(v["count"].as_i64(), Some(5));
+
+    let mut s = TcpStream::connect(at).unwrap();
+    let req1 = "GET /health HTTP/1.1\r\nHost: jet\r\nConnection: keep-alive\r\nContent-Length: 0\r\n\r\n";
+    let req2 = "GET /v1/models HTTP/1.1\r\nHost: jet\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    s.write_all(req1.as_bytes()).unwrap();
+    s.write_all(req2.as_bytes()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    assert!(out.contains("Connection: keep-alive\r\n") && out.contains("\"status\":\"ok\""), "{}", out);
+    assert!(out.contains("\"object\":\"list\""), "{}", out);
 }

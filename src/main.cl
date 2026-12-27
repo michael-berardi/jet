@@ -160,6 +160,7 @@ fn run(args: &Vec<String>) -> Result<(), String> {
         return Err("no prompt: pass -p PROMPT".to_string());
     }
     let mut cfg = configure(&rest)?;
+    cfg.max_concurrent = 1;
     if images.is_empty() {
         cfg.mmproj_path.clear();
     }
@@ -192,6 +193,7 @@ fn run(args: &Vec<String>) -> Result<(), String> {
             images: images,
             sampling: SamplingParams { temperature: temperature, ..SamplingParams::default() },
             max_tokens: max_tokens,
+            count_only: false,
         },
         events: events,
         cancel: Arc::new(AtomicBool::new(false)),

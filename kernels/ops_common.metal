@@ -141,9 +141,34 @@ kernel void jet_argmax_vocab_t(
 template [[host_name("jet_argmax_vocab")]] kernel decltype(jet_argmax_vocab_t<float>) jet_argmax_vocab_t<float>;
 template [[host_name("jet_argmax_vocab_bf16")]] kernel decltype(jet_argmax_vocab_t<bfloat>) jet_argmax_vocab_t<bfloat>;
 
-// ---- top-k / top-p sampling (two dispatches) ----
-// JetSampleParams.pad = shard count. top_k is capped at 64; 0 means 64.
-// greedy != 0 or temperature <= 0 selects the maximum.
+// ---- repetition / frequency / presence penalties (in place on f32 logits) ----
+// 0 logits f32 [rows][vocab], 1 meta JetPenaltyRow [rows], 2 entries uint2 [total] {token_id, count}.
+// threadgroups = rows, 64 threads.
+kernel void jet_apply_penalties(
+    device float *logits [[buffer(0)]],
+    device const JetPenaltyRow *meta [[buffer(1)]],
+    device const uint2 *entries [[buffer(2)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tgs [[threads_per_threadgroup]])
+{
+    const JetPenaltyRow m = meta[row];
+    if (m.count == 0) return;
+    device float *in = logits + ulong(row) * m.vocab;
+    const bool has_rp = m.repeat_penalty != 1.0f && m.repeat_penalty > 0.0f;
+    const bool has_fp = m.freq_penalty != 0.0f || m.pres_penalty != 0.0f;
+    for (uint i = tid; i < m.count; i += tgs) {
+        const uint2 e = entries[m.offset + i];
+        if (e.x >= m.vocab) continue;
+        float v = in[e.x];
+        if (has_rp) v = v > 0.0f ? v / m.repeat_penalty : v * m.repeat_penalty;
+        if (has_fp) v -= m.freq_penalty * float(e.y) + m.pres_penalty;
+        in[e.x] = v;
+    }
+}
+
+// ---- top-k / top-p / min-p sampling (two dispatches) ----
+// JetSampleParams.pad = shard count. top_k is capped at 64; 0 means full-vocab top_p via shard partition sums.
 #define JET_SAMPLE_MAX_K 64u
 struct JetCandidate { float logit; uint id; };
 inline uint jet_sample_k(uint k) { return k == 0 ? JET_SAMPLE_MAX_K : min(k, JET_SAMPLE_MAX_K); }
@@ -161,6 +186,78 @@ inline void jet_topk_insert(thread JetCandidate *top, thread uint &count, uint k
 // candidates carry the token ids of the whole one.
 #define JET_NARROW_HEAD 95744u
 #define JET_NARROW_TAIL 248000u
+template <typename T, bool Narrow, bool Stats>
+inline void jet_sample_shard_body(
+    device const T *logits,
+    device JetCandidate *out,
+    device float *shard_z,
+    threadgroup float *best,
+    threadgroup float *lowest,
+    JetSampleParams p,
+    uint2 gid,
+    uint tid,
+    uint2 tgs,
+    uint lane,
+    uint sg,
+    uint nsg)
+{
+    const uint k = jet_sample_k(p.top_k);
+    const uint span = (p.vocab + p.pad - 1) / p.pad;
+    JetCandidate top[JET_SAMPLE_MAX_K];
+    uint count = 0;
+    device const T *in = logits + ulong(gid.y) * p.vocab;
+    const uint end = min(p.vocab, (gid.x + 1) * span), begin = min(gid.x * span, end);
+    float bound = -FLT_MAX, row_max = -FLT_MAX;
+    const bool want_z = Stats && p.top_k == 0 && p.temperature > 0.0f;
+    if (tgs.x <= 256 && tgs.x >= k && tgs.y == 1) {
+        float4 most = -FLT_MAX;
+        uint i = begin;
+        for (; i + 4 <= end; i += 4) most = max(most, float4(vec<T, 4>(*(device const packed_vec<T, 4> *)(in + i))));
+        for (; i < end; ++i) most.x = max(most.x, float(in[i]));
+        const float own = max(max(most.x, most.y), max(most.z, most.w));
+        best[tid] = own;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint larger = 0;
+        for (uint j = 0; j < tgs.x; ++j) {
+            larger += best[j] > own;
+            if (want_z) row_max = max(row_max, best[j]);
+        }
+        const float low = simd_min(larger < k ? own : FLT_MAX);
+        if (lane == 0) lowest[sg] = low;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        bound = FLT_MAX;
+        for (uint j = 0; j < nsg; ++j) bound = min(bound, lowest[j]);
+    }
+    float z = 0.0f;
+    const float inv_t = want_z ? (1.0f / p.temperature) : 0.0f;
+    uint i = begin;
+    for (; i + 4 <= end; i += 4) {
+        const float4 v = float4(vec<T, 4>(*(device const packed_vec<T, 4> *)(in + i)));
+        if (want_z) {
+            const float4 d = (v - row_max) * inv_t;
+            const float4 e = select(exp(d), 0.0f, d < -25.0f);
+            z += (e.x + e.y) + (e.z + e.w);
+        }
+        if (!any(v >= bound)) continue;
+        for (uint j = 0; j < 4; ++j) if (v[j] >= bound) jet_topk_insert(top, count, k, v[j], i + j);
+    }
+    for (; i < end; ++i) {
+        const float v = float(in[i]);
+        if (want_z) {
+            const float d = (v - row_max) * inv_t;
+            if (d >= -25.0f) z += exp(d);
+        }
+        if (v >= bound) jet_topk_insert(top, count, k, v, i);
+    }
+    if (Narrow)
+        for (uint j = 0; j < count; ++j)
+            if (top[j].id >= JET_NARROW_HEAD) top[j].id += JET_NARROW_TAIL - JET_NARROW_HEAD;
+    device JetCandidate *dst = out + (ulong(gid.y) * p.pad + gid.x) * JET_SAMPLE_MAX_K;
+    for (uint j = 0; j < min(count + 1, JET_SAMPLE_MAX_K); ++j)
+        dst[j] = j < count ? top[j] : JetCandidate{-FLT_MAX, 0xffffffffu};
+    if (Stats) shard_z[ulong(gid.y) * p.pad + gid.x] = z;
+}
+
 template <typename T, bool Narrow>
 kernel void jet_sample_shard_topk_t(
     device const T *logits [[buffer(0)]],
@@ -174,54 +271,37 @@ kernel void jet_sample_shard_topk_t(
     uint nsg [[simdgroups_per_threadgroup]])
 {
     threadgroup float best[256], lowest[64];
-    const uint k = jet_sample_k(p.top_k);
-    const uint span = (p.vocab + p.pad - 1) / p.pad;
-    JetCandidate top[JET_SAMPLE_MAX_K];
-    uint count = 0;
-    device const T *in = logits + ulong(gid.y) * p.vocab;
-    const uint end = min(p.vocab, (gid.x + 1) * span), begin = min(gid.x * span, end);
-    float bound = -FLT_MAX;
-    if (tgs.x <= 256 && tgs.x >= k && tgs.y == 1) {
-        float4 most = -FLT_MAX;
-        uint i = begin;
-        for (; i + 4 <= end; i += 4) most = max(most, float4(vec<T, 4>(*(device const packed_vec<T, 4> *)(in + i))));
-        for (; i < end; ++i) most.x = max(most.x, float(in[i]));
-        const float own = max(max(most.x, most.y), max(most.z, most.w));
-        best[tid] = own;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        uint larger = 0;
-        for (uint j = 0; j < tgs.x; ++j) larger += best[j] > own;
-        const float low = simd_min(larger < k ? own : FLT_MAX);
-        if (lane == 0) lowest[sg] = low;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        bound = FLT_MAX;
-        for (uint j = 0; j < nsg; ++j) bound = min(bound, lowest[j]);
-    }
-    uint i = begin;
-    for (; i + 4 <= end; i += 4) {
-        const float4 v = float4(vec<T, 4>(*(device const packed_vec<T, 4> *)(in + i)));
-        if (!any(v >= bound)) continue;
-        for (uint j = 0; j < 4; ++j) if (v[j] >= bound) jet_topk_insert(top, count, k, v[j], i + j);
-    }
-    for (; i < end; ++i) if (float(in[i]) >= bound) jet_topk_insert(top, count, k, float(in[i]), i);
-    if (Narrow)
-        for (uint j = 0; j < count; ++j)
-            if (top[j].id >= JET_NARROW_HEAD) top[j].id += JET_NARROW_TAIL - JET_NARROW_HEAD;
-    device JetCandidate *dst = out + (ulong(gid.y) * p.pad + gid.x) * JET_SAMPLE_MAX_K;
-    for (uint i = 0; i < min(count + 1, JET_SAMPLE_MAX_K); ++i)
-        dst[i] = i < count ? top[i] : JetCandidate{-FLT_MAX, 0xffffffffu};
+    jet_sample_shard_body<T, Narrow, false>(logits, out, nullptr, best, lowest, p, gid, tid, tgs, lane, sg, nsg);
 }
 template [[host_name("jet_sample_shard_topk")]] kernel decltype(jet_sample_shard_topk_t<float, false>) jet_sample_shard_topk_t<float, false>;
 template [[host_name("jet_sample_shard_topk_bf16")]] kernel decltype(jet_sample_shard_topk_t<bfloat, false>) jet_sample_shard_topk_t<bfloat, false>;
 template [[host_name("jet_sample_shard_topk_narrow")]] kernel decltype(jet_sample_shard_topk_t<float, true>) jet_sample_shard_topk_t<float, true>;
 template [[host_name("jet_sample_shard_topk_narrow_bf16")]] kernel decltype(jet_sample_shard_topk_t<bfloat, true>) jet_sample_shard_topk_t<bfloat, true>;
 
-// threads = rows. The draw for row r is a hash of (seed, r); vary seed per step.
-kernel void jet_sample_topkp(
-    device const JetCandidate *shards [[buffer(0)]],
-    device uint *tokens [[buffer(1)]],
+kernel void jet_sample_shard_topk_full(
+    device const float *logits [[buffer(0)]],
+    device JetCandidate *out [[buffer(1)]],
     constant JetSampleParams &p [[buffer(2)]],
-    uint row [[thread_position_in_grid]])
+    device float *shard_z [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tgs [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint nsg [[simdgroups_per_threadgroup]])
+{
+    threadgroup float best[256], lowest[64];
+    jet_sample_shard_body<float, false, true>(logits, out, shard_z, best, lowest, p, gid, tid, tgs, lane, sg, nsg);
+}
+
+// threads = rows. The draw for row r is a hash of (seed, r); vary seed per step.
+template <bool Full>
+inline void jet_sample_topkp_body(
+    device const JetCandidate *shards,
+    device uint *tokens,
+    device const float *shard_z,
+    JetSampleParams p,
+    uint row)
 {
     const uint k = jet_sample_k(p.top_k);
     JetCandidate top[JET_SAMPLE_MAX_K];
@@ -235,13 +315,29 @@ kernel void jet_sample_topkp(
         }
     }
     if (count == 0) { tokens[row] = 0; return; }
-    if (p.greedy != 0 || !(p.temperature > 0.0f)) { tokens[row] = top[0].id; return; }
+    if (!(p.temperature > 0.0f)) { tokens[row] = top[0].id; return; }
     float prob[JET_SAMPLE_MAX_K];
     float sum = 0.0f;
     for (uint i = 0; i < count; ++i) { prob[i] = exp((top[i].logit - top[0].logit) / p.temperature); sum += prob[i]; }
-    uint keep = 0;
+    float denom = sum;
+    if (Full && p.top_k == 0) {
+        float total_z = 0.0f;
+        for (uint s = 0; s < p.pad; ++s) total_z += shard_z[ulong(row) * p.pad + s];
+        denom = max(sum, total_z);
+    }
+    uint keep = count;
+    if (p.top_p < 1.0f) {
+        float acc = 0.0f;
+        for (uint i = 0; i < count; ++i) {
+            acc += prob[i];
+            if (acc >= p.top_p * denom) { keep = i + 1; break; }
+        }
+    }
+    if (p.min_p > 0.0f) {
+        while (keep > 1 && prob[keep - 1] < p.min_p) --keep;
+    }
     float mass = 0.0f;
-    while (keep < count) { mass += prob[keep++]; if (mass >= p.top_p * sum) break; }
+    for (uint i = 0; i < keep; ++i) mass += prob[i];
     uint state = (p.seed ^ (row * 0x9E3779B9u)) * 747796405u + 2891336453u;
     state = ((state >> ((state >> 28) + 4)) ^ state) * 277803737u;
     state = (state >> 22) ^ state;
@@ -250,6 +346,25 @@ kernel void jet_sample_topkp(
     uint pick = keep - 1;
     for (uint i = 0; i < keep; ++i) { acc += prob[i]; if (target < acc) { pick = i; break; } }
     tokens[row] = top[pick].id;
+}
+
+kernel void jet_sample_topkp(
+    device const JetCandidate *shards [[buffer(0)]],
+    device uint *tokens [[buffer(1)]],
+    constant JetSampleParams &p [[buffer(2)]],
+    uint row [[thread_position_in_grid]])
+{
+    jet_sample_topkp_body<false>(shards, tokens, nullptr, p, row);
+}
+
+kernel void jet_sample_topkp_full(
+    device const JetCandidate *shards [[buffer(0)]],
+    device uint *tokens [[buffer(1)]],
+    constant JetSampleParams &p [[buffer(2)]],
+    device const float *shard_z [[buffer(3)]],
+    uint row [[thread_position_in_grid]])
+{
+    jet_sample_topkp_body<true>(shards, tokens, shard_z, p, row);
 }
 
 // ---- conversions and row copy ----

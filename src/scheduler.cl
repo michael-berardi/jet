@@ -113,6 +113,25 @@ impl Scheduler {
     /// Admits waiting jobs, reads one chunk of their prompts, then advances every running answer.
     fn turn(&mut self) -> Result<(), String> {
         self.drop_cancelled();
+        let mut keep: Vec<Job> = Vec::new();
+        for job in self.waiting.drain(..) {
+            if job.request.count_only {
+                match self.read(&job) {
+                    Ok(Ok((prompt, _))) => {
+                        let _ = job.events.send(GenerationEvent::Done(
+                            "stop".to_string(),
+                            Usage { prompt_tokens: prompt.len() as i64, completion_tokens: 0, cached_tokens: 0 },
+                        ));
+                    }
+                    Ok(Err(e)) | Err(e) => {
+                        let _ = job.events.send(GenerationEvent::Error(e));
+                    }
+                }
+            } else {
+                keep.push(job);
+            }
+        }
+        self.waiting = keep;
         while !self.waiting.is_empty() && self.active.len() < self.cfg.max_concurrent as usize {
             let job = self.waiting.remove(0);
             self.admit(job)?;
@@ -132,6 +151,9 @@ impl Scheduler {
             }
         }
         let slots: Vec<usize> = self.active.iter().filter(|a| a.decoding).map(|a| a.slot).collect::<Vec<usize>>();
+        if slots.is_empty() {
+            return Ok(());
+        }
         let width = self.engine()?.lanes();
         let mut from: usize = 0;
         while from < slots.len() {

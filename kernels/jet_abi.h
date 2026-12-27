@@ -189,8 +189,19 @@ typedef struct {
     jet_f32 top_p;
     jet_u32 top_k;
     jet_u32 seed;
-    jet_u32 greedy;
+    jet_f32 min_p;
     jet_u32 pad;
 } JetSampleParams;
+
+typedef struct {
+    jet_u32 offset;
+    jet_u32 count;
+    jet_f32 repeat_penalty;
+    jet_f32 freq_penalty;
+    jet_f32 pres_penalty;
+    jet_u32 vocab;
+    jet_u32 pad0;
+    jet_u32 pad1;
+} JetPenaltyRow;
 
 #endif // JET_ABI_H

@@ -59,6 +59,8 @@ const TREE_FIELDS: i64 = 5;
 const TREE_BRANCHES: i64 = 16;
 /// The most tokens of an earlier occurrence of a sequence's tail that join its draft tree.
 const LOOKUP_ROWS: usize = 8;
+const LOOKUP_STRONG_ROWS: usize = 15;
+const MAX_PENALTY_UNIQUE: usize = 512;
 /// The token that stands for each row of an image, and the side of the square of pixels that becomes a row.
 const IMAGE_TOKEN: i64 = 248056;
 const IMAGE_CELL: i64 = 32;
@@ -237,10 +239,13 @@ struct Pipelines {
     row_copy: i64,
     rmsnorm: i64,
     argmax: i64,
+    penalties: i64,
     shard_topk: i64,
+    shard_topk_full: i64,
     shard_topk_narrow: i64,
     head_topk_narrow: i64,
     topkp: i64,
+    topkp_full: i64,
     hc_norm: i64,
     hc_low: i64,
     hc_mix: i64,
@@ -1162,6 +1167,9 @@ struct Scratch {
     logits: Buf,
     selected: Buf,
     candidates: Buf,
+    shard_z: Buf,
+    penalty_meta: Buf,
+    penalty_entries: Buf,
 }
 
 // ---- Sequences ----
@@ -1170,7 +1178,7 @@ struct SlotBuffers {
     kv: Buf,
     kv_scale: Buf,
     kv_block_scale: Buf,
-    index_history: Buf,
+    index_tail: [Buf; 2],
     index_blocks: Buf,
     state: [Buf; 2],
     conv: [Buf; 2],
@@ -1183,6 +1191,9 @@ struct SlotBuffers {
     saved_state: Buf,
     saved_conv: Buf,
     saved_ple: Buf,
+    saved_index_tail: Buf,
+    saved_draft_keys: Buf,
+    saved_draft_values: Buf,
 }
 
 /// An image of a prompt: `cols` x `lines` rows, which take the places of as many image tokens.
@@ -1242,6 +1253,7 @@ struct Slot {
     /// follows, 0 for `next` and r + 1 for proposal r.
     proposals: Vec<i64>,
     parents: Vec<i64>,
+    proposal_odds: Vec<f64>,
     /// The tokens whose rows `ple_next` holds or is about to.
     fetched: Vec<i64>,
 
@@ -1254,6 +1266,8 @@ struct Slot {
     conv_at: usize,
     /// First row of the convolution histories.
     conv_row: i64,
+    /// First row of the QSA indexer tail history.
+    index_row: i64,
     /// Length of the prompt that `saved_*` belongs to, 0 for none.
     saved: usize,
 }
@@ -1317,12 +1331,19 @@ enum Choice {
     Cpu,
 }
 
-fn choice(p: &SamplingParams) -> Choice {
-    if p.repeat_penalty != 1.0 {
-        Choice::Cpu
-    } else if p.temperature <= 0.0 {
+fn choice(p: &SamplingParams, generated_len: usize) -> Choice {
+    if p.has_penalties() {
+        let within_gpu = (p.repeat_last_n >= 0 && p.repeat_last_n as usize <= MAX_PENALTY_UNIQUE)
+            || (generated_len + VERIFY_ROWS as usize <= MAX_PENALTY_UNIQUE);
+        if !within_gpu {
+            return Choice::Cpu;
+        }
+    }
+    if p.temperature <= 0.0 {
         Choice::Greedy
-    } else if p.top_k >= 1 && p.top_k <= 64 && p.min_p <= 0.0 {
+    } else if p.top_k >= 1 && p.top_k <= 64 {
+        Choice::Gpu
+    } else if p.top_k == 0 && (p.top_p < 1.0 || p.min_p > 0.0) {
         Choice::Gpu
     } else {
         Choice::Cpu
@@ -1376,7 +1397,9 @@ pub struct Engine {
     max_ctx: i64,
     kv_ctx: i64,
     chunk: i64,
+    sparse_chunk: i64,
     batch: i64,
+    moe_packed: bool,
     kv_format: i64,
     half_state: bool,
     /// The most rows of a sequence in a decode pass, and the least probability of a drafted one.
@@ -1729,7 +1752,7 @@ fn allocate_scratch(gpu: &Gpu, chunk: i64, batch: i64, vocab: i64, kv_ctx: i64) 
         index_q: rows(1024)?,
         index_k: rows(256)?,
         index_queries: rows(1024)?,
-        scores: rows(kv_ctx)?,
+        scores: gpu.alloc(std::cmp::min(chunk * kv_ctx, 128 << 20), false)?,
         lists: rows((TOP_BLOCKS + 2) * 4)?,
         qsa_split_partials: gpu.alloc(batch * 16 * QSA_SPLITS * QSA_PART_BYTES, true)?,
         ids: rows(TOP_K * 4)?,
@@ -1753,6 +1776,9 @@ fn allocate_scratch(gpu: &Gpu, chunk: i64, batch: i64, vocab: i64, kv_ctx: i64) 
         logits: gpu.alloc(batch * vocab * 4, false)?,
         selected: gpu.alloc(batch * 4, false)?,
         candidates: gpu.alloc(batch * SHARDS * CANDIDATE_BYTES, false)?,
+        shard_z: gpu.alloc(batch * SHARDS * 4, false)?,
+        penalty_meta: gpu.alloc(batch * 32, false)?,
+        penalty_entries: gpu.alloc(batch * MAX_PENALTY_UNIQUE as i64 * 8, false)?,
     })
 }
 
@@ -1822,10 +1848,13 @@ impl Engine {
             row_copy: gpu.pipeline("jet_row_copy_vec4")?,
             rmsnorm: gpu.pipeline("jet_rmsnorm_bf16")?,
             argmax: gpu.pipeline("jet_argmax_vocab")?,
+            penalties: gpu.pipeline("jet_apply_penalties")?,
             shard_topk: gpu.pipeline("jet_sample_shard_topk")?,
+            shard_topk_full: gpu.pipeline("jet_sample_shard_topk_full")?,
             shard_topk_narrow: gpu.pipeline("jet_sample_shard_topk_narrow")?,
             head_topk_narrow: gpu.pipeline("jet_tgemm_q6_k_topk_narrow")?,
             topkp: gpu.pipeline("jet_sample_topkp")?,
+            topkp_full: gpu.pipeline("jet_sample_topkp_full")?,
             hc_norm: gpu.pipeline("jet_hc_norm_combine")?,
             hc_low: gpu.pipeline("jet_hc_low_silu")?,
             hc_mix: gpu.pipeline("jet_hc_mix_apply_bf16")?,
@@ -1903,8 +1932,9 @@ impl Engine {
 
         let max_ctx = std::cmp::min(cfg.max_ctx, native_ctx);
         let kv_ctx = ceil_div(max_ctx + VERIFY_ROWS, 64) * 64;
-        // Block scores take rows x context bytes: long contexts read prompts in smaller chunks.
-        let chunk = std::cmp::max(64, std::cmp::min(CHUNK_ROWS, (128 << 20) / kv_ctx / 64 * 64));
+        // Keep full 1024-row prefill chunks for dense prompts; only cap chunk size when sparse block scoring runs.
+        let chunk = CHUNK_ROWS;
+        let sparse_chunk = std::cmp::max(64, std::cmp::min(CHUNK_ROWS, (128 << 20) / kv_ctx / 64 * 64));
         let block = std::cmp::max(2, std::cmp::min(cfg.draft_block_size, VERIFY_ROWS));
         let lanes = std::cmp::min(cfg.max_concurrent, BATCH_ROWS / std::cmp::min(block, BATCH_BLOCK));
         let batch = std::cmp::min(lanes * std::cmp::max(block, 16), BATCH_ROWS);
@@ -1926,6 +1956,7 @@ impl Engine {
                 next: -1,
                 proposals: Vec::new(),
                 parents: Vec::new(),
+                proposal_odds: Vec::new(),
                 fetched: Vec::new(),
 
                 prompt: Vec::new(),
@@ -1935,6 +1966,7 @@ impl Engine {
                 state_at: 0,
                 conv_at: 0,
                 conv_row: 0,
+                index_row: 0,
                 saved: 0,
             });
         }
@@ -1968,7 +2000,9 @@ impl Engine {
             max_ctx: max_ctx,
             kv_ctx: kv_ctx,
             chunk: chunk,
+            sparse_chunk: sparse_chunk,
             batch: batch,
+            moe_packed: w.moe.iter().all(|m| m.gate.packed),
             kv_format: match cfg.kv_format {
                 KvFormat::Bf16 => 0,
                 KvFormat::Int8 => 1,
@@ -1981,6 +2015,22 @@ impl Engine {
 
             stats: Stats::default(),
         };
+        let ws = ffi::m4_working_set_bytes(ctx);
+        if ws > 0 {
+            let open_n = std::cmp::min(cfg.max_concurrent, 8);
+            let slot_est = engine.estimate_slot_bytes();
+            let model_est = std::fs::metadata(&cfg.model_path).map(|m| m.len() as i64).unwrap_or(0);
+            let full_est = model_est + slot_est * open_n;
+            if full_est > ws {
+                eprintln!(
+                    "jet: note: model + {} slots at ctx {} needs ~{:.1} GiB (GPU working set {:.1} GiB); lower --ctx-size or --parallel if memory is tight",
+                    open_n,
+                    max_ctx,
+                    full_est as f64 / 1073741824.0,
+                    ws as f64 / 1073741824.0
+                );
+            }
+        }
         // Opened up front: getting this memory takes long enough to stall the running answers.
         for slot in 0..std::cmp::min(cfg.max_concurrent, 8) as usize {
             engine.open_slot(slot)?;
@@ -2070,13 +2120,15 @@ impl Engine {
         let conv = gdn * (3 + VERIFY_ROWS) * WIDTH * 2;
         let ple = (9 + VERIFY_ROWS) * WIDTH * 2;
         let ring = if self.draft.is_some() { DRAFT_LAYERS as i64 * 2 * DRAFT_WINDOW * 128 * 2 } else { 256 };
-        let index = self.qsa.len() as i64 * self.kv_ctx * 256;
+        let qsa = self.qsa.len() as i64;
+        let index_tail = qsa * (3 + VERIFY_ROWS) * 256;
+        let index_blocks = qsa * (self.kv_ctx / 4) * 256;
         let bufs = SlotBuffers {
             kv: g.alloc(entries * self.kv_entry_bytes(), true)?,
             kv_scale: g.alloc(if self.kv_format == 0 { 256 } else { entries * 4 }, true)?,
             kv_block_scale: g.alloc(if self.kv_format == 2 { entries * 16 } else { 256 }, true)?,
-            index_history: g.alloc(index, true)?,
-            index_blocks: g.alloc(index / 4, true)?,
+            index_tail: [g.alloc(index_tail, true)?, g.alloc(index_tail, true)?],
+            index_blocks: g.alloc(index_blocks, true)?,
             state: [g.alloc(state, false)?, g.alloc(state, false)?],
             conv: [g.alloc(conv, false)?, g.alloc(conv, false)?],
             ple: [g.alloc(ple, false)?, g.alloc(ple, false)?],
@@ -2086,6 +2138,9 @@ impl Engine {
             saved_state: g.alloc(state, false)?,
             saved_conv: g.alloc(gdn * 3 * WIDTH * 2, false)?,
             saved_ple: g.alloc(9 * WIDTH * 2, false)?,
+            saved_index_tail: g.alloc(qsa * 3 * 256, true)?,
+            saved_draft_keys: g.alloc(ring, true)?,
+            saved_draft_values: g.alloc(ring, true)?,
         };
         self.slots[slot].bufs = Some(bufs);
         Ok(())
@@ -2211,24 +2266,45 @@ impl Engine {
         s.next = -1;
         s.proposals.clear();
         s.parents.clear();
+        s.proposal_odds.clear();
         s.fetched.clear();
         s.sampler = Sampler::new(params);
         Ok(keep as i64)
     }
 
+    fn estimate_slot_bytes(&self) -> i64 {
+        let entries = self.qsa.len() as i64 * 2 * self.kv_ctx * 2;
+        let gdn = self.gdn.len() as i64;
+        let qsa = self.qsa.len() as i64;
+        let state = gdn * self.state_bytes();
+        let conv = gdn * (3 + VERIFY_ROWS) * WIDTH * 2;
+        let ple = (9 + VERIFY_ROWS) * WIDTH * 2;
+        let ring = if self.draft.is_some() { DRAFT_LAYERS as i64 * 2 * DRAFT_WINDOW * 128 * 2 } else { 256 };
+        let kv_bytes = entries * self.kv_entry_bytes()
+            + if self.kv_format == 0 { 256 } else { entries * 4 }
+            + if self.kv_format == 2 { entries * 16 } else { 256 };
+        let index_bytes = qsa * (3 + VERIFY_ROWS) * 256 * 2 + qsa * (self.kv_ctx / 4) * 256 + qsa * 3 * 256;
+        kv_bytes + index_bytes + state * 3 + conv * 2 + gdn * 3 * WIDTH * 2 + ple * 2 + 9 * WIDTH * 2 + ring * 4
+    }
+
     fn clear(&mut self, slot: usize) {
         let ctx = self.gpu.ctx;
         let layers = self.gdn.len() as i64;
+        let qsa = self.qsa.len() as i64;
         let b = self.bufs(slot);
         ffi::m4_zero(ctx, b.state[0].id, 0, layers * self.state_bytes());
         for l in 0..layers {
             ffi::m4_zero(ctx, b.conv[0].id, l * (3 + VERIFY_ROWS) * WIDTH * 2, 3 * WIDTH * 2);
         }
         ffi::m4_zero(ctx, b.ple[0].id, 0, 9 * WIDTH * 2);
+        for q in 0..qsa {
+            ffi::m4_zero(ctx, b.index_tail[0].id, q * (3 + VERIFY_ROWS) * 256, 3 * 256);
+        }
         let s = &mut self.slots[slot];
         s.state_at = 0;
         s.conv_at = 0;
         s.conv_row = 0;
+        s.index_row = 0;
         s.saved = 0;
     }
 
@@ -2236,8 +2312,11 @@ impl Engine {
     fn save(&mut self, slot: usize) {
         let ctx = self.gpu.ctx;
         let layers = self.gdn.len() as i64;
+        let qsa = self.qsa.len() as i64;
         let row = self.slots[slot].conv_row * WIDTH * 2;
+        let idx_row = self.slots[slot].index_row * 256;
         let (state_at, conv_at) = (self.slots[slot].state_at, self.slots[slot].conv_at);
+        let ring = if self.draft.is_some() { DRAFT_LAYERS as i64 * 2 * DRAFT_WINDOW * 128 * 2 } else { 0 };
         let b = self.bufs(slot);
         ffi::m4_copy(ctx, b.state[state_at].id, 0, b.saved_state.id, 0, layers * self.state_bytes());
         for l in 0..layers {
@@ -2245,12 +2324,22 @@ impl Engine {
             ffi::m4_copy(ctx, b.conv[conv_at].id, from, b.saved_conv.id, l * 3 * WIDTH * 2, 3 * WIDTH * 2);
         }
         ffi::m4_copy(ctx, b.ple[conv_at].id, row, b.saved_ple.id, 0, 9 * WIDTH * 2);
+        for q in 0..qsa {
+            let from = q * (3 + VERIFY_ROWS) * 256 + idx_row;
+            ffi::m4_copy(ctx, b.index_tail[conv_at].id, from, b.saved_index_tail.id, q * 3 * 256, 3 * 256);
+        }
+        if ring > 0 {
+            ffi::m4_copy(ctx, b.draft_keys.id, 0, b.saved_draft_keys.id, 0, ring);
+            ffi::m4_copy(ctx, b.draft_values.id, 0, b.saved_draft_values.id, 0, ring);
+        }
         self.slots[slot].saved = self.slots[slot].tokens.len();
     }
 
     fn restore(&mut self, slot: usize) {
         let ctx = self.gpu.ctx;
         let layers = self.gdn.len() as i64;
+        let qsa = self.qsa.len() as i64;
+        let ring = if self.draft.is_some() { DRAFT_LAYERS as i64 * 2 * DRAFT_WINDOW * 128 * 2 } else { 0 };
         let b = self.bufs(slot);
         ffi::m4_copy(ctx, b.saved_state.id, 0, b.state[0].id, 0, layers * self.state_bytes());
         for l in 0..layers {
@@ -2258,10 +2347,19 @@ impl Engine {
             ffi::m4_copy(ctx, b.saved_conv.id, l * 3 * WIDTH * 2, b.conv[0].id, to, 3 * WIDTH * 2);
         }
         ffi::m4_copy(ctx, b.saved_ple.id, 0, b.ple[0].id, 0, 9 * WIDTH * 2);
+        for q in 0..qsa {
+            let to = q * (3 + VERIFY_ROWS) * 256;
+            ffi::m4_copy(ctx, b.saved_index_tail.id, q * 3 * 256, b.index_tail[0].id, to, 3 * 256);
+        }
+        if ring > 0 {
+            ffi::m4_copy(ctx, b.saved_draft_keys.id, 0, b.draft_keys.id, 0, ring);
+            ffi::m4_copy(ctx, b.saved_draft_values.id, 0, b.draft_values.id, 0, ring);
+        }
         let s = &mut self.slots[slot];
         s.state_at = 0;
         s.conv_at = 0;
         s.conv_row = 0;
+        s.index_row = 0;
     }
 
     // ---- Generation ----
@@ -2270,7 +2368,12 @@ impl Engine {
     /// `busy`: while others wait for their next tokens. Returns the slots that took part, each with its first generated
     /// token once its prompt is done.
     pub fn prefill_batch(&mut self, slots: &Vec<usize>, busy: bool) -> Result<Vec<(usize, Option<i64>)>, String> {
-        let next_chunk = if busy { std::cmp::min(self.chunk, BUSY_CHUNK_ROWS) } else { self.chunk };
+        let any_sparse = slots.iter().any(|slot| {
+            let s = &self.slots[*slot];
+            (s.tokens.len() as i64 + std::cmp::min(self.chunk, (s.prompt.len() - s.tokens.len()) as i64)) / 4 > TOP_BLOCKS
+        });
+        let base_chunk = if any_sparse { std::cmp::min(self.chunk, self.sparse_chunk) } else { self.chunk };
+        let next_chunk = if busy { std::cmp::min(base_chunk, BUSY_CHUNK_ROWS) } else { base_chunk };
         let mut chunk = next_chunk;
         if !busy && slots.len() == 1 {
             let s = &self.slots[slots[0]];
@@ -2313,17 +2416,18 @@ impl Engine {
                 self.ahead = Some((prompt[from..to].to_vec(), prompt[from - 2], prompt[from - 1]));
             }
         }
+        let modes: Vec<Choice> = segs.iter().map(|seg| self.slot_choice(seg.slot)).collect();
         self.forward(&segs)?;
         let mut out: Vec<(usize, Option<i64>)> = Vec::new();
         let mut at: i64 = 0;
-        for seg in segs.iter() {
+        for (idx, seg) in segs.iter().enumerate() {
             self.keep(seg, &(0..seg.tokens.len()).collect::<Vec<usize>>());
             if seg.output == Output::None {
                 out.push((seg.slot, None));
                 continue;
             }
             self.forget_pictures(seg.slot);
-            let token = self.choose(seg.slot, at)?;
+            let token = self.choose(seg.slot, at, modes[idx])?;
             at += 1;
             // Running a short prompt again is cheaper than keeping its state.
             if self.slots[seg.slot].prompt.len() >= SAVED_PROMPT {
@@ -2360,15 +2464,16 @@ impl Engine {
             block += segs[segs.len() - 1].blocks();
         }
 
+        let modes: Vec<Choice> = segs.iter().map(|seg| self.slot_choice(seg.slot)).collect();
         self.forward(&segs)?;
         let mut out: Vec<Vec<i64>> = Vec::new();
-        for seg in segs.iter() {
+        for (idx, seg) in segs.iter().enumerate() {
             let mut fresh: Vec<i64> = Vec::new();
             // The rows whose tokens the model agrees with, each the row before the next one.
             let mut path: Vec<usize> = vec![0];
             loop {
                 let at = path[path.len() - 1];
-                let token = self.choose(seg.slot, seg.row + at as i64)?;
+                let token = self.choose(seg.slot, seg.row + at as i64, modes[idx])?;
                 self.slots[seg.slot].generated.push(token);
                 fresh.push(token);
                 match (at + 1..seg.tokens.len()).find(|r| seg.parents[*r] == at as i64 && seg.tokens[*r] == token) {
@@ -2389,8 +2494,8 @@ impl Engine {
         Ok(out)
     }
 
-    /// Adds what followed an earlier occurrence of the slot's tail, `next` included, to its proposals, as far as the
-    /// sequences of the last pass leave room in the next one.
+    /// Adds what followed an earlier occurrence of the slot's tail, `next` included, to its proposals.
+    /// Strong n-gram matches (4+ tokens) can preempt low-probability draft leaves instead of being starved.
     fn graft_lookup(&mut self, slot: usize, segs: &Vec<Segment>) {
         let mut rows = segs.len();
         for seg in segs.iter() {
@@ -2399,8 +2504,22 @@ impl Engine {
         let room = (self.batch as usize).saturating_sub(rows);
         let s = &mut self.slots[slot];
         let most = std::cmp::min(s.proposals.len() + room, (VERIFY_ROWS - 1) as usize);
-        let found = s.lookup.propose_with_next(s.next, LOOKUP_ROWS);
-        lookup::graft(&mut s.proposals, &mut s.parents, &found, most);
+        let (mut found, match_len) = s.lookup.propose_with_next_match(s.next, LOOKUP_STRONG_ROWS);
+        if found.is_empty() {
+            return;
+        }
+        if match_len < 5 && found.len() > LOOKUP_ROWS {
+            found.truncate(LOOKUP_ROWS);
+        }
+        if match_len >= 4 {
+            let (base_p, decay) = if match_len >= 5 { (0.88, 0.96) } else { (0.65, 0.90) };
+            lookup::graft_priority(&mut s.proposals, &mut s.parents, &mut s.proposal_odds, &found, base_p, decay, most);
+        } else {
+            lookup::graft(&mut s.proposals, &mut s.parents, &found, most);
+            while s.proposal_odds.len() < s.proposals.len() {
+                s.proposal_odds.push(0.45);
+            }
+        }
     }
 
     /// Drops the last proposals of the slots that have most, until a pass over all of them fits: they may come from
@@ -2421,6 +2540,7 @@ impl Engine {
                 break;
             }
             self.slots[longest].parents.pop();
+            self.slots[longest].proposal_odds.pop();
             rows -= 1;
         }
     }
@@ -2451,9 +2571,14 @@ impl Engine {
         (back(2), back(1))
     }
 
-    /// The token after output row `row`, as the slot's sampling settings pick it.
-    fn choose(&mut self, slot: usize, row: i64) -> Result<i64, String> {
-        if choice(&self.slots[slot].sampler.params) != Choice::Cpu {
+    fn slot_choice(&self, slot: usize) -> Choice {
+        let s = &self.slots[slot];
+        choice(&s.sampler.params, s.generated.len())
+    }
+
+    /// The token after output row `row`, using the `Choice` snapshotted before `forward()`.
+    fn choose(&mut self, slot: usize, row: i64, mode: Choice) -> Result<i64, String> {
+        if mode != Choice::Cpu {
             return Ok(ffi::m4_read_u32(self.gpu.ctx, self.s.selected.id, row * 4));
         }
         let mut logits: Vec<f32> = Vec::new();
@@ -2478,6 +2603,7 @@ impl Engine {
         }
         s.conv_at = 1 - s.conv_at;
         s.conv_row = if short { kept } else { 0 };
+        s.index_row = if short { ((seg.pos + kept) / 4 - seg.pos / 4) * 4 } else { 0 };
         if all {
             s.state_at = 1 - s.state_at;
         } else {
@@ -2793,8 +2919,11 @@ impl Engine {
                     table.push(ffi::m4_gpu_address(self.gpu.ctx, buf.id, if used { at * bytes } else { 0 }));
                 }
             }
-            table.push(ffi::m4_gpu_address(self.gpu.ctx, b.index_history.id, q as i64 * self.kv_ctx * 256));
-            table.push(ffi::m4_gpu_address(self.gpu.ctx, b.index_blocks.id, q as i64 * self.kv_ctx * 64));
+            let slot = &self.slots[seg.slot];
+            let tail_layer = q as i64 * (3 + VERIFY_ROWS) * 256;
+            table.push(ffi::m4_gpu_address(self.gpu.ctx, b.index_tail[slot.conv_at].id, tail_layer + slot.index_row * 256));
+            table.push(ffi::m4_gpu_address(self.gpu.ctx, b.index_tail[1 - slot.conv_at].id, tail_layer));
+            table.push(ffi::m4_gpu_address(self.gpu.ctx, b.index_blocks.id, q as i64 * (self.kv_ctx / 4) * 256));
         }
         ffi::pack_u64_slice(&table)
     }
@@ -3286,7 +3415,10 @@ impl Engine {
         if !blocks.is_empty() {
             self.gpu.write(self.s.block_positions, &blocks);
         }
-        ffi::m4_zero(ctx, self.s.counts.id, 0, LAYERS as i64 * EXPERTS * 4);
+        if rows > ROUTE_ROWS || !self.moe_packed {
+            ffi::m4_zero(ctx, self.s.counts.id, 0, LAYERS as i64 * EXPERTS * 4);
+        }
+        let has_gpu_penalties = self.prepare_penalties(segs);
 
         self.gpu.begin()?;
         self.encode_pending();
@@ -3377,7 +3509,7 @@ impl Engine {
             }
             gpu.linear_exact(&self.head, s.hidden, HIDDEN, s.logits, self.vocab, outputs, 0);
             gpu.barrier();
-            self.encode_selection(segs);
+            self.encode_selection(segs, has_gpu_penalties);
             gpu.mark(HEAD);
         }
         // Drafting belongs to the same submission: after one that is only a few milliseconds long, macOS may unwire
@@ -3401,39 +3533,124 @@ impl Engine {
         Ok(())
     }
 
+    /// Stages per-row repetition/frequency/presence penalty lists into GPU buffers before command encoding.
+    fn prepare_penalties(&self, segs: &Vec<Segment>) -> bool {
+        let mut needed = false;
+        for seg in segs.iter() {
+            if seg.outputs() > 0 && self.slot_choice(seg.slot) != Choice::Cpu && self.slots[seg.slot].sampler.params.has_penalties() {
+                needed = true;
+                break;
+            }
+        }
+        if !needed {
+            return false;
+        }
+        let mut meta: Vec<u32> = Vec::new();
+        let mut entries: Vec<u32> = Vec::new();
+        for seg in segs.iter() {
+            let n = seg.outputs() as usize;
+            if n == 0 {
+                continue;
+            }
+            let slot = &self.slots[seg.slot];
+            let p = &slot.sampler.params;
+            let active = self.slot_choice(seg.slot) != Choice::Cpu && p.has_penalties();
+            let rp_bits = (p.repeat_penalty as f32).to_bits();
+            let fp_bits = (p.frequency_penalty as f32).to_bits();
+            let pp_bits = (p.presence_penalty as f32).to_bits();
+            for r in 0..n {
+                if !active {
+                    for _ in 0..8 { meta.push(0); }
+                    continue;
+                }
+                let mut extra: Vec<i64> = Vec::new();
+                if seg.output == Output::All && r > 0 {
+                    let mut cur = r;
+                    while cur > 0 {
+                        extra.push(seg.tokens[cur]);
+                        cur = seg.parents[cur] as usize;
+                    }
+                    extra.reverse();
+                }
+                let base_len = slot.generated.len();
+                let total = base_len + extra.len();
+                let window = if p.repeat_last_n < 0 { total } else { std::cmp::min(total, p.repeat_last_n as usize) };
+                let from = total - window;
+                let mut counts: std::collections::HashMap<i64, u32> = std::collections::HashMap::new();
+                for idx in from..total {
+                    let tok = if idx < base_len { slot.generated[idx] } else { extra[idx - base_len] };
+                    let c = counts.get(&tok).copied().unwrap_or(0);
+                    counts.insert(tok, c + 1);
+                }
+                let offset = (entries.len() / 2) as u32;
+                let count = counts.len() as u32;
+                for (tok, cnt) in counts.iter() {
+                    entries.push(*tok as u32);
+                    entries.push(*cnt);
+                }
+                meta.push(offset);
+                meta.push(count);
+                meta.push(rp_bits);
+                meta.push(fp_bits);
+                meta.push(pp_bits);
+                meta.push(self.vocab as u32);
+                meta.push(0);
+                meta.push(0);
+            }
+        }
+        self.gpu.write(self.s.penalty_meta, &meta);
+        if !entries.is_empty() {
+            self.gpu.write(self.s.penalty_entries, &entries);
+        }
+        true
+    }
+
     /// Picks tokens on the GPU for the sequences whose settings allow it.
-    fn encode_selection(&self, segs: &Vec<Segment>) {
+    fn encode_selection(&self, segs: &Vec<Segment>, has_penalties: bool) {
         let gpu = &self.gpu;
         let s = &self.s;
+        let outputs: i64 = segs.iter().map(|seg| seg.outputs()).sum();
+        if has_penalties && outputs > 0 {
+            gpu.set(self.pso.penalties);
+            gpu.bind(0, s.logits);
+            gpu.bind(1, s.penalty_meta);
+            gpu.bind(2, s.penalty_entries);
+            gpu.groups(outputs, 1, 64);
+            gpu.barrier();
+        }
         let mut row: i64 = 0;
         for seg in segs.iter() {
             let n = seg.outputs();
             let p = &self.slots[seg.slot].sampler.params;
             let logits = s.logits.at(row * self.vocab * 4);
             let selected = s.selected.at(row * 4);
-            match choice(p) {
+            match self.slot_choice(seg.slot) {
                 Choice::Greedy => {
                     gpu.set(self.pso.argmax);
                     gpu.bind(0, logits);
                     gpu.bind(1, selected);
-                    ffi::m4_cmd_set_u32x8(gpu.ctx, 2, n, self.vocab, 0, 0, 1, 0, 1, 0);
+                    ffi::m4_cmd_set_u32x8(gpu.ctx, 2, n, self.vocab, 0, 0, 1, 0, 0, 0);
                     gpu.groups(n, 1, 1024);
                 }
                 Choice::Gpu => {
                     let candidates = s.candidates.at(row * SHARDS * CANDIDATE_BYTES);
+                    let shard_z = s.shard_z.at(row * SHARDS * 4);
                     let temperature = ffi::f32_bits(p.temperature);
                     let top_p = ffi::f32_bits(p.top_p);
+                    let min_p = ffi::f32_bits(p.min_p);
                     let seed = (p.seed as i64 & 0x7FFFFFFF) ^ (seg.pos * 40503 & 0x7FFFFFFF);
-                    gpu.set(self.pso.shard_topk);
+                    gpu.set(self.pso.shard_topk_full);
                     gpu.bind(0, logits);
                     gpu.bind(1, candidates);
-                    ffi::m4_cmd_set_u32x8(gpu.ctx, 2, n, self.vocab, temperature, top_p, p.top_k, seed, 0, SHARDS);
+                    ffi::m4_cmd_set_u32x8(gpu.ctx, 2, n, self.vocab, temperature, top_p, p.top_k, seed, min_p, SHARDS);
+                    gpu.bind(3, shard_z);
                     gpu.threads(SHARDS, n);
                     gpu.barrier();
-                    gpu.set(self.pso.topkp);
+                    gpu.set(self.pso.topkp_full);
                     gpu.bind(0, candidates);
                     gpu.bind(1, selected);
-                    ffi::m4_cmd_set_u32x8(gpu.ctx, 2, n, self.vocab, temperature, top_p, p.top_k, seed, 0, SHARDS);
+                    ffi::m4_cmd_set_u32x8(gpu.ctx, 2, n, self.vocab, temperature, top_p, p.top_k, seed, min_p, SHARDS);
+                    gpu.bind(3, shard_z);
                     gpu.threads(n, 1);
                 }
                 Choice::Cpu => {}
@@ -3462,7 +3679,7 @@ impl Engine {
         let mut lanes: Vec<usize> = Vec::new();
         if self.draft.is_some() {
             for (i, seg) in segs.iter().enumerate() {
-                if seg.output != Output::None && choice(&self.slots[seg.slot].sampler.params) != Choice::Cpu {
+                if seg.output != Output::None && self.slot_choice(seg.slot) != Choice::Cpu {
                     lanes.push(i);
                 }
             }
@@ -3759,7 +3976,7 @@ impl Engine {
             gpu.set(if narrow { self.pso.shard_topk_narrow } else { self.pso.shard_topk });
             gpu.bind(0, d.logits);
             gpu.bind(1, self.s.candidates);
-            ffi::m4_cmd_set_u32x8(gpu.ctx, 2, proposed, vocab, 0, 0, DRAFT_TOP_K, 0, 1, SHARDS);
+            ffi::m4_cmd_set_u32x8(gpu.ctx, 2, proposed, vocab, 0, 0, DRAFT_TOP_K, 0, 0, SHARDS);
             gpu.threads(SHARDS, proposed);
             gpu.barrier();
         }
@@ -3786,6 +4003,7 @@ impl Engine {
         for seg in segs.iter() {
             self.slots[seg.slot].proposals.clear();
             self.slots[seg.slot].parents.clear();
+            self.slots[seg.slot].proposal_odds.clear();
         }
         let from = match &self.draft {
             Some(d) => d.trees,
@@ -3808,6 +4026,7 @@ impl Engine {
         let worth = worth_verifying(&odds, self.batch as usize);
         for (lane, i) in lanes.iter().enumerate() {
             let s = &mut self.slots[segs[*i].slot];
+            s.proposal_odds.clear();
             let first = lane * VERIFY_ROWS as usize;
             // Where the rows of the tree went. A row is likelier than those after it, so it stays if one of them does.
             let mut place = vec![0i64; VERIFY_ROWS as usize];
@@ -3815,6 +4034,7 @@ impl Engine {
                 if *keep {
                     s.proposals.push(word(first + r + 1) as i64);
                     s.parents.push(place[word(field + first + r + 1) as usize]);
+                    s.proposal_odds.push(odds[lane][r]);
                     place[r + 1] = s.proposals.len() as i64;
                 }
             }
@@ -3836,14 +4056,18 @@ fn worth_verifying(odds: &Vec<Vec<f64>>, most: usize) -> Vec<Vec<bool>> {
     // Of equal ones, the earlier rows of a tree go first.
     order.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
     let mut tokens = odds.len() as f64;
+    let mut rows = odds.len() as i32;
     let mut cost = PASS_ROWS + LANE_ROWS * tokens;
     for (chance, r, lane) in order.iter().take(most - odds.len()) {
-        if *chance * cost <= tokens {
+        // MoE unique experts follow 256*(1 - (31/32)^R): marginal row cost is concave as batch grows.
+        let marginal = 0.25 + 0.75 * (31.0_f64 / 32.0_f64).powi(rows);
+        if *chance * cost <= tokens * marginal {
             break;
         }
         worth[*lane][*r] = true;
         tokens += *chance;
-        cost += 1.0;
+        cost += marginal;
+        rows += 1;
     }
     worth
 }
