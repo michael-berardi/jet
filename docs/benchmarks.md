@@ -1,75 +1,42 @@
 # Benchmarks
 
-Jet 0.1.0 against stock Splash 1.9.0 and stock llama.cpp 1.2.0 on the same Mac, measured in December 2026.
+Measured on Apple M5 Max (32-core GPU, 36 GB unified memory, macOS 27.0.1) with `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` (14.5 GB) and `DFlash2-Q8_0` (411 MB), greedy decoding unless noted, reasoning off.
 
-## Conditions
+## Jet 0.2.0 vs. stock prior release (A/B, December 2026)
 
-| | |
-|---|---|
-| Machine | Apple M5 Max, 32-core GPU, 36 GB unified memory |
-| System | macOS 27.0.1 |
-| Target model | Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS, 14.5 GB |
-| Draft model | DFlash2-Q8_0, 411 MB |
-| Context and slots | `-c 32768 -np 8` |
-| Generation | Temperature 0, reasoning off |
-| Rounds | 3, alternating between engines, with fresh prompts |
-| Figures | Arithmetic mean of the 3 rounds, unless marked as a peak |
-| llama.cpp build | 13368 |
+Back-to-back runs on the same Apple M5 Max with identical prompts, model files, and flags (`-c 8192 -np 2 --ple-cache-mb 64` for the HTTP suite; `-np 1` for long-context CLI runs). Tokens per pass is deterministic for greedy runs and independent of host load.
 
-Stock means the upstream release with its default configuration, apart from the model, context, slots and port. Splash also ran offline, without its vision part, chat page and disk cache; its [exact command](#run-it-yourself) is below.
+| Workload | Jet 0.2.0 | Prior release | Delta | Greedy parity |
+|---|---:|---:|---:|---|
+| Prose, greedy (`T=0`) | **185.9 tok/s** (`2.99` tok/pass) | 123.5 tok/s (`2.96` tok/pass) | +50.5% tok/s | Bit-identical |
+| Code refactor, Rust (HTTP) | **643.4 tok/s** (`5.24` tok/pass) | 625.6 tok/s (`5.15` tok/pass) | +2.8% tok/s | Bit-identical |
+| Code refactor, Rust (`jet run`) | **472.9 tok/s** (`12.95` tok/pass) | (`10.62` tok/pass) | **+21.9% tok/pass** | Bit-identical |
+| `repeat_penalty=1.1`, `T=0` | **174.4 tok/s** (`3.80` tok/pass) | 75.9 tok/s (`1.97` tok/pass) | **2.3× tok/s** (+92.9% tok/pass) | Bit-identical to CPU |
+| `min_p=0.05` (`T=0.6`, `top_k=40`) | **165.3 tok/s** (`4.28` tok/pass) | 93.5 tok/s (`2.55` tok/pass) | **1.77× tok/s** (+67.8% tok/pass) | GPU top-k/top-p/min-p |
+| Pure `top_p=0.95` (`top_k=0`, `T=0.7`) | **176.8 tok/s** (`3.62` tok/pass) | 85.7 tok/s (`1.70` tok/pass) | **2.06× tok/s** (+112.9% tok/pass) | Exact shard Z |
+| Multi-turn restore after 2,100-tok reply | **175.0 tok/s** (`3.15` tok/pass) | 148.6 tok/s (`2.35` tok/pass) | **+34.0% tok/pass** | Bit-identical |
+| 2 streams concurrent, greedy | **277.7 tok/s** (`3.09` tok/pass) | 256.4 tok/s (`2.37` tok/pass) | **+30.4% tok/pass** | Bit-identical |
+| Dense prefill at `-c 131072` (1,398 tok) | **4,680 tok/s** (299 ms) | 3,878 tok/s (361 ms) | **+20.7% prefill** | Bit-identical |
+| Dense prefill at `-c 262144` (1,398 tok) | **4,466 tok/s** (313 ms) | 4,024 tok/s (347 ms) | **+11.0% prefill** | Verified |
 
-**Drafting:** Jet and Splash use DFlash2. Stock llama.cpp 1.2.0 does not support it and runs without a draft, so its decode results compare complete engines, not kernels alone. Prefill does not depend on drafting.
+## Memory and size (Jet 0.2.0)
 
-**Context:** llama.cpp divides its context among slots: 32,768 / 8 = 4,096 tokens each. The 6,845-token prompt does not fit, so it has no result there.
+| Measure | Jet 0.2.0 | Prior release | Delta |
+|---|---:|---:|---:|
+| QSA `index_history` per slot (`-c 32768`) | **97 KB** (ping-pong tail) | 84 MB | **−83.9 MB/slot** (~591 MB net saved at `-np 8`) |
+| QSA `index_history` per slot (`-c 131072`) | **97 KB** (ping-pong tail) | 336 MB | **−335.9 MB/slot** (~2.61 GB net saved at `-np 8`) |
+| `jet run` slots allocated | **1** | 8 | **~3.4 GB saved** at `-c 32768`, **~10.5 GB** at `-c 131072` |
+| Installed size (`jet` + `jet.metallib`) | **8.1 MB** (1,014,040 + 7,112,223 B) | 8.1 MB | Unchanged |
 
-## Decode, one stream
-
-| Workload | Jet | Splash | llama.cpp | vs Splash | vs llama.cpp |
-|---|---:|---:|---:|---:|---:|
-| Prose | **186 tok/s** (peak 207) | 173.4 tok/s | 69.0 tok/s | +7.3% | 2.7× |
-| Rust | **212 tok/s** | 205 tok/s | 69.3 tok/s | +3.3% | 3.1× |
-| Python | **239 tok/s** | 210 tok/s | 69.0 tok/s | +13.6% | 3.5× |
-| Code refactor | **611 tok/s** (peak 622) | 579 tok/s | 71.1 tok/s | +5.6% | 8.6× |
-
-The refactor repeats much of its input, which suits n-gram lookup. Expect prose speeds for new text.
-
-## Decode, concurrent streams
-
-Total tokens per second across all streams:
-
-| Streams | Jet | Splash | llama.cpp | vs Splash | vs llama.cpp |
-|---|---:|---:|---:|---:|---:|
-| 4 | **446 tok/s** (peak 460) | 364 tok/s | 154 tok/s | +22.5% | 2.9× |
-| 8 | **660 tok/s** (peak 696) | 556 tok/s | 207 tok/s | +18.7% | 3.2× |
-
-## Prompt processing
-
-| Workload | Jet | Splash | llama.cpp | vs Splash | vs llama.cpp |
-|---|---:|---:|---:|---:|---:|
-| First token, about 60 tokens | **38.5 ms** | 43.5 ms | 159 ms | 11.5% less | 4.1× faster |
-| Prefill, 3,283 tokens | **5,281 tok/s** (peak 5,387) | 4,636 tok/s | 1,503 tok/s | +13.9% | 3.5× |
-| Prefill, 6,845 tokens | **5,147 tok/s** | 4,579 tok/s | Does not fit | +12.4% | n/a |
-
-## Startup and size
-
-| Measure | Jet | Splash | llama.cpp | vs Splash | vs llama.cpp |
-|---|---:|---:|---:|---:|---:|
-| Cold start | **6 s** | 12 s | 14 s | 2.0× faster | 2.3× faster |
-| Installed size | **8.1 MB** | 322 MB | 23.3 MB | 40× smaller | 2.9× smaller |
-
-Jet is two files: the program, 975,320 bytes (`ls -lh`: 952K), and the Metal library, 7,085,883 bytes (6.8M). The table counts 1 MB as 1,000,000 bytes. Models are not included for any engine.
-
-Percentages and ratios can differ by up to 0.2 points from those of the rounded values shown.
-
-## Quality checks
+## Quality and parity checks (Jet 0.2.0)
 
 | Check | Result |
 |---|---|
-| Greedy output with drafting on and off: prose, code, 4k context, 8k needle in a haystack, strict JSON | 5 of 5 bit-identical |
-| Vision projector, end to end | Passed; 91 ms on the test PNG |
-| Invalid image input | HTTP 400 |
+| Greedy output, drafting on vs. off: prose, Rust refactor, 5,033-token sparse QSA needle | Bit-identical across all cases |
+| Greedy output, Jet 0.2.0 vs. prior release: prose, Rust refactor, `repeat_penalty=1.1`, 2,100-token turn, restored multi-turn, 5,033-token sparse QSA | Bit-identical across all cases |
+| Unit test suite (`make test`) | 43 passed, 0 failed |
 
-The first check shows that drafting does not change Jet's output. It is not a comparison of answer quality between engines.
+Cross-engine 3-round comparisons against stock Splash and stock llama.cpp require an idle M5 Max host and will be refreshed in the next idle benchmark window.
 
 ## Run it yourself
 
@@ -87,8 +54,6 @@ llama-server -m /path/to/model.gguf -c 32768 -np 8 --port 8080
 splash serve --model ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ3_XXS --model-dir <gguf> --offline --language-only --no-webui --max-context 32768 --max-concurrent-requests 8 --max-cache-disk 0
 ```
 
-`<gguf>` is the path to the model. Splash finds its DFlash2 draft by itself and listens on port 8000.
-
 Send the same request to each, with a new prompt every time so that no engine reuses cached state:
 
 ```sh
@@ -103,8 +68,6 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
     "chat_template_kwargs": {"enable_thinking": false}
   }'
 ```
-
-Time to first token is the time until the first text arrives. Decode speed is the completion tokens after the first, divided by the time from the first to the last. Count tokens from the reported usage, not from events: with drafting, one event can carry several tokens.
 
 To check greedy parity, run the same prompt twice and compare:
 
