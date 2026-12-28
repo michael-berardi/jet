@@ -86,7 +86,7 @@ main() {
     printf '%s\n' "$version" | LC_ALL=C grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$' ||
         die "'$version' is not a version such as 0.1.0"
 
-    archive="jet-v$version-darwin-arm64.tar.gz"
+    archive="jet-v$version-macos-arm64.tar.gz"
     base="$REPO/releases/download/v$version"
     trap cleanup EXIT
     trap 'exit 1' HUP INT TERM

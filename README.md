@@ -37,7 +37,7 @@ Apple M5 Max, 32-core GPU, 36 GB · Qwen4-35B-A3B · 32k context · 8 slots · g
 
 ## Install
 
-Requires an M5 or later Mac with macOS 26.4 or newer.
+Requires an Apple Silicon Mac (M5 or later) with macOS 26.4 or newer.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/michael-berardi/jet/main/install.sh | sh

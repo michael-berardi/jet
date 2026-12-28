@@ -24,7 +24,7 @@ A Homebrew install is updated with `brew upgrade jet`, which `jet update` runs f
 Off by default. Turn on with `jet update --auto on`, or answer `y` after an update. When a check finds a new release, it is installed in the background and used from the next start. The log is `update.log` in the cache folder, 256 KB at most. If an install fails, the current version keeps working, `jet update --check` shows the cause and the notice returns. `--auto off` removes the log.
 
 ## Verification
-The release's `jet-v<version>-darwin-arm64.tar.gz` is checked against its `SHA256SUMS`. On a mismatch nothing is installed.
+The release's `jet-v<version>-macos-arm64.tar.gz` is checked against its `SHA256SUMS`. On a mismatch nothing is installed.
 
 ## Rollback
 `jet` and `jet.metallib` are replaced together, and both old files are kept with the suffix `.previous`. `jet update --rollback` restores them and skips the version you left. They are removed after the new version has completed a `jet run`, or at the first command after 7 days.

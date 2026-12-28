@@ -668,7 +668,7 @@ fn update_version_comparison() {
     assert!(update::parse_release("{\"tag_name\":\"v0.2.0\",\"draft\":true}").is_err());
     let line = format!("version = \"{}\"", update::VERSION);
     assert!(include_str!("../clack.toml").contains(line.as_str()));
-    assert_eq!(update::asset_name("0.2.0"), "jet-v0.2.0-darwin-arm64.tar.gz".to_string());
+    assert_eq!(update::asset_name("0.2.0"), "jet-v0.2.0-macos-arm64.tar.gz".to_string());
 }
 
 #[test]

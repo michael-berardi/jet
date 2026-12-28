@@ -2,6 +2,10 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.4.2] - 2026-12-28
+
+- **Renamed macOS (Apple Silicon) release archive**: switched from `jet-v<ver>-darwin-arm64.tar.gz` to `jet-v<ver>-macos-arm64.tar.gz` across `install.sh`, `src/update.cl`, tests, and docs.
+
 ## [0.4.1] - 2026-12-28
 
 - **Rebuilt with Clack 0.10.7**: recompiled the native Apple silicon binary with Clack 0.10.7 and Developer ID code signing/notarization, with no kernel, inference, or CLI behavior changes.

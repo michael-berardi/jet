@@ -7,7 +7,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
 /// Matches `clack.toml`; a unit test holds the two together.
-pub const VERSION: &str = "0.4.1";
+pub const VERSION: &str = "0.4.2";
 
 const AGENT: &str = "jet-update-check";
 const METALLIB: &str = "jet.metallib";
@@ -278,7 +278,7 @@ pub fn check_due(state: &UpdateState, at: u64) -> bool {
 }
 
 pub fn asset_name(version: &str) -> String {
-    format!("jet-v{}-darwin-arm64.tar.gz", version)
+    format!("jet-v{}-macos-arm64.tar.gz", version)
 }
 
 /// The digest listed for `name` in a `SHA256SUMS` file.
