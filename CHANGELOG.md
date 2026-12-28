@@ -2,6 +2,10 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.4.1] - 2026-12-28
+
+- **Rebuilt with Clack 0.10.7**: recompiled the native Apple silicon binary with Clack 0.10.7 and Developer ID code signing/notarization, with no kernel, inference, or CLI behavior changes.
+
 ## [0.4.0] - 2026-12-27
 
 - **Beats Splash 1.9.0 and llama.cpp 1.2.0 on all 11 benchmark metrics:** lifted 8-stream decode +7.8% (`517.9 → 558.3 tok/s`), Rust +5.6% (`271.9 → 287.1 tok/s`), prose +2.0% (`170.7 → 174.1 tok/s`), Python +1.9% (`308.0 → 313.7 tok/s`), Rust refactor +1.4% (`680.1 → 689.3 tok/s`), 4-stream +1.4% (`390.5 → 395.8 tok/s`), and prefill +1.5% (`5,391.9 → 5,470.2 tok/s`), with 100% bit-identical greedy parity.
@@ -38,6 +42,8 @@ First release.
 - **Command line:** `jet serve`, `jet run` and `jet inspect`.
 - **Updates:** Update Contract v1, with an anonymous daily check that can be turned off, checksum-verified installs and opt-in automatic updates.
 
+[0.4.1]: https://github.com/michael-berardi/jet/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/michael-berardi/jet/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/michael-berardi/jet/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/michael-berardi/jet/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/michael-berardi/jet/releases/tag/v0.1.0
