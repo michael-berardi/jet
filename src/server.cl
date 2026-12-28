@@ -119,6 +119,7 @@ struct State {
     ready: Arc<AtomicBool>,
     serial: AtomicI64,
     active: AtomicI64,
+    inflight: Arc<AtomicI64>,
     /// Unix seconds, reported as each model's `created`.
     started: i64,
 }
@@ -1076,7 +1077,7 @@ fn preflight(s: &mut Client) {
     }
 }
 
-fn route(state: &State, s: &mut Client, req: &HttpRequest) {
+fn route(state: &State, s: &mut Client, req: &HttpRequest, counted: &mut bool) {
     if req.method == "OPTIONS" {
         preflight(s);
         return;
@@ -1092,12 +1093,24 @@ fn route(state: &State, s: &mut Client, req: &HttpRequest) {
             respond(s, 405, &error_body(api, 405, "use POST"));
             return;
         }
+        if !*counted {
+            state.inflight.fetch_add(1, Ordering::SeqCst);
+            *counted = true;
+        }
         let text = String::from_utf8_lossy(&req.body).to_string();
         match serde_json::from_str::<Value>(&text) {
             Ok(body) => generate(state, s, api, &body),
             Err(e) => respond(s, 400, &error_body(api, 400, &format!("body is not JSON: {}", e))),
         }
+        if *counted {
+            state.inflight.fetch_sub(1, Ordering::SeqCst);
+            *counted = false;
+        }
         return;
+    }
+    if *counted {
+        state.inflight.fetch_sub(1, Ordering::SeqCst);
+        *counted = false;
     }
     match (req.method.as_str(), req.path.as_str()) {
         ("POST", "/v1/messages/count_tokens") => {
@@ -1162,6 +1175,7 @@ fn handle(state: &State, mut s: Client) {
     }
     let _ = s.tcp.set_write_timeout(Some(Duration::from_secs(60)));
     let mut handled: usize = 0;
+    let mut counted = true;
     loop {
         let timeout = if handled == 0 { Duration::from_secs(60) } else { Duration::from_secs(30) };
         let _ = s.tcp.set_read_timeout(Some(timeout));
@@ -1170,7 +1184,11 @@ fn handle(state: &State, mut s: Client) {
                 if handled + 1 >= 256 {
                     s.keep_alive = false;
                 }
-                route(state, &mut s, &req);
+                route(state, &mut s, &req, &mut counted);
+                if counted {
+                    state.inflight.fetch_sub(1, Ordering::SeqCst);
+                    counted = false;
+                }
                 handled += 1;
                 if !s.keep_alive {
                     break;
@@ -1183,6 +1201,9 @@ fn handle(state: &State, mut s: Client) {
                 break;
             }
         }
+    }
+    if counted {
+        state.inflight.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -1200,12 +1221,17 @@ pub fn bind(cfg: &JetConfig) -> Result<TcpListener, String> {
 
 /// Accepts connections for ever, one thread each. `ready` is raised by the engine once the model is loaded.
 pub fn serve(listener: TcpListener, cfg: JetConfig, jobs: mpsc::Sender<Job>, ready: Arc<AtomicBool>) -> Result<(), String> {
+    serve_with_active(listener, cfg, jobs, ready, Arc::new(AtomicI64::new(0)))
+}
+
+pub fn serve_with_active(listener: TcpListener, cfg: JetConfig, jobs: mpsc::Sender<Job>, ready: Arc<AtomicBool>, active: Arc<AtomicI64>) -> Result<(), String> {
     let state = Arc::new(State {
         cfg: cfg,
         jobs: Mutex::new(jobs),
         ready: ready,
         serial: AtomicI64::new(1),
         active: AtomicI64::new(0),
+        inflight: active,
         started: now_secs(),
     });
     for conn in listener.incoming() {
@@ -1222,6 +1248,7 @@ pub fn serve(listener: TcpListener, cfg: JetConfig, jobs: mpsc::Sender<Job>, rea
             respond(&mut s, 503, &error_body(Api::Chat, 503, "too many connections"));
             continue;
         }
+        state.inflight.fetch_add(1, Ordering::SeqCst);
         let shared = state.clone();
         let _worker = std::thread::spawn(move || {
             handle(&shared, s);

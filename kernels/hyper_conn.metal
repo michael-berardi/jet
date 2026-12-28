@@ -472,6 +472,7 @@ template <bool Aligned>
 template [[host_name("jet_hc_down_batched_q8_0")]] kernel decltype(jet_hc_down_batched_t<false>) jet_hc_down_batched_t<false>;
 template [[host_name("jet_hc_down_aligned_q8_0")]] kernel decltype(jet_hc_down_batched_t<true>) jet_hc_down_batched_t<true>;
 
+
 // Sums the slices with the norm factors of their streams.
 // 0 partial sums and 1 squares (of jet_hc_down_batched_q8_0), 2 low out bf16 [rows][256] = silu(u / 4),
 // 3 norm factors out f32 [rows][4], 4 alpha out f32 [rows][4], 5 params. threadgroups = rows, 288 threads.
@@ -550,11 +551,11 @@ template <bool Normalized, uint Splits, bool Aligned>
     }
     part[sg][lane] = sums;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg != 0) return;
-#pragma clang loop unroll(full)
-    for (uint q = 0; q < 4; ++q) {
+    if (sg >= 4) return;
+    {
+        const uint q = sg;
         const uint m = at.y + 8 * (q % 2), d = d0 + at.x + 16 * (q / 2);
-        if (m >= rows) continue;
+        if (m >= rows) return;
         const ulong row = m0 + m;
         const float4 r = Normalized ? 1.0f : factors[row];
         float4 sum = 0.0f;
@@ -981,3 +982,4 @@ template [[host_name("jet_hc_down_int8_split_q8_0")]] kernel decltype(jet_hc_dow
             bfloat4((part[0][lane].v[q] + part[1][lane].v[q] + part[2][lane].v[q] + part[3][lane].v[q]) * 0.25f);
     }
 }
+

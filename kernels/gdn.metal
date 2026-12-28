@@ -232,7 +232,7 @@ template [[host_name("jet_gdn_prefill_chunk")]] kernel decltype(jet_gdn_recurren
 // kq holds the unit keys and queries; value(t) gives rows r0 and r0 + 8 of the values of token t.
 // Tree: the rows form a tree instead, and a row starts from the state of its parent. order then holds the steps (see
 // jet_gdn_tree_order), and the state goes nowhere: which path continues is not known yet.
-template <bool Tree, class Value>
+template <bool Tree, bool HalfState = false, class Value>
 inline void jet_gdn_rows(
     Value value,
     device const bfloat *z,
@@ -256,7 +256,7 @@ inline void jet_gdn_rows(
 {
     const uint n = min(p.rows, 16u);
     const uint column = lane % 4, r0 = sg * 16 + lane / 4;
-    const bool half_state = (p.flags & 1u) != 0;
+    const bool half_state = HalfState || ((p.flags & 1u) != 0);
     const ulong at = ((ulong(p.slot_id) * p.v_heads + head) * 128 + r0) * 32 + column * 8;  // in float4; row 8 on: + 256
 
     float4 S[2][8];
@@ -268,12 +268,13 @@ inline void jet_gdn_rows(
                                  : ((device const float4 *)state_in)[at + 256 * r + i];
 
     float2 o[16];
-    float4 saved[Tree ? 3 : 1][2][8];
+    using Saved4 = conditional_t<HalfState, bfloat4, float4>;
+    Saved4 saved[Tree ? 3 : 1][2][8];
     for (uint step = 0; step < n; ++step) {
         const uint t = Tree ? order[step].x : step;
         if (Tree && order[step].y) {
 #pragma clang loop unroll(full)
-            for (uint i = 0; i < 8; ++i) { S[0][i] = saved[order[step].y - 1][0][i]; S[1][i] = saved[order[step].y - 1][1][i]; }
+            for (uint i = 0; i < 8; ++i) { S[0][i] = float4(saved[order[step].y - 1][0][i]); S[1][i] = float4(saved[order[step].y - 1][1][i]); }
         }
         const ulong gate = t * gate_stride + head;
         const float beta = float(bfloat(jet_sigmoid(float(beta_raw[gate]))));
@@ -306,7 +307,7 @@ inline void jet_gdn_rows(
         }
         if (Tree && order[step].z) {
 #pragma clang loop unroll(full)
-            for (uint i = 0; i < 8; ++i) { saved[order[step].z - 1][0][i] = S[0][i]; saved[order[step].z - 1][1][i] = S[1][i]; }
+            for (uint i = 0; i < 8; ++i) { saved[order[step].z - 1][0][i] = Saved4(S[0][i]); saved[order[step].z - 1][1][i] = Saved4(S[1][i]); }
         }
     }
     if (!Tree) {
@@ -458,7 +459,7 @@ inline void jet_gdn_tree_order(device const uint *parent, uint n, threadgroup uc
         at = next;
     }
 }
-template <bool Tree>
+template <bool Tree, bool HalfState = false>
 inline void jet_gdn_fused_rows(
     device const bfloat *qkvz,
     device const bfloat *gates,
@@ -514,7 +515,7 @@ inline void jet_gdn_fused_rows(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint r0 = sg * 16 + lane / 4;
     threadgroup const bfloat4 (*values)[32] = kqv[2];
-    jet_gdn_rows<Tree>([=](uint t) { return float2(float(values[t][r0 / 4][r0 % 4]), float(values[t][r0 / 4 + 2][r0 % 4])); },
+    jet_gdn_rows<Tree, HalfState>([=](uint t) { return float2(float(values[t][r0 / 4][r0 % 4]), float(values[t][r0 / 4 + 2][r0 % 4])); },
                  qkvz + p.conv_dim, wide, gates, gates + p.v_heads, 2 * p.v_heads, a_scale, dt_bias, norm_w, state_in,
                  state_out, out, p, head, lane, sg, kqv, squares, order);
 }
@@ -554,7 +555,7 @@ template [[host_name("jet_gdn_conv_decode_tree")]] kernel decltype(jet_gdn_conv_
 
 // jet_gdn_conv_decode_fused for all lanes at once: 0 to 2, 5 to 7, 10 and 11 as there, of the whole pass, 3 lanes; rows
 // and slot_id of the params are unused. threadgroups = (lanes, 32), 256 threads.
-template <bool Tree>
+template <bool Tree, bool HalfState = false>
 [[max_total_threads_per_threadgroup(256)]] kernel void jet_gdn_conv_decode_lanes_t(
     device const bfloat *qkvz [[buffer(0)]],
     device const bfloat *gates [[buffer(1)]],
@@ -578,13 +579,15 @@ template <bool Tree>
     p.rows = l.rows;
     p.slot_id = 0;
     const ulong row = l.row, values = row * p.v_heads * 128;
-    jet_gdn_fused_rows<Tree>(qkvz + row * p.conv_dim + values, gates + row * 2 * p.v_heads, conv, l.conv_in, l.conv_out,
+    jet_gdn_fused_rows<Tree, HalfState>(qkvz + row * p.conv_dim + values, gates + row * 2 * p.v_heads, conv, l.conv_in, l.conv_out,
                        a_scale, dt_bias, norm_w, l.state_in, l.state_out, out + values, p, group.y, lane, sg, kqv,
                        squares, parent + row, order);
 }
 template [[host_name("jet_gdn_conv_decode_lanes")]] kernel decltype(jet_gdn_conv_decode_lanes_t<false>) jet_gdn_conv_decode_lanes_t<false>;
 // 12 parent uint [rows of the pass], counted from the first row of the lane. The states out are not written.
-template [[host_name("jet_gdn_conv_decode_tree_lanes")]] kernel decltype(jet_gdn_conv_decode_lanes_t<true>) jet_gdn_conv_decode_lanes_t<true>;
+template [[host_name("jet_gdn_conv_decode_tree_lanes")]] kernel decltype(jet_gdn_conv_decode_lanes_t<true, false>) jet_gdn_conv_decode_lanes_t<true, false>;
+template [[host_name("jet_gdn_conv_decode_lanes_bf16")]] kernel decltype(jet_gdn_conv_decode_lanes_t<false, true>) jet_gdn_conv_decode_lanes_t<false, true>;
+template [[host_name("jet_gdn_conv_decode_tree_lanes_bf16")]] kernel decltype(jet_gdn_conv_decode_lanes_t<true, true>) jet_gdn_conv_decode_lanes_t<true, true>;
 
 // ---- Prefill in blocks of 16 tokens on the neural accelerators ----
 // jet_gdn_prefill_solve -> barrier -> jet_gdn_prefill_scan. Same result as jet_gdn_prefill_chunk up to rounding.

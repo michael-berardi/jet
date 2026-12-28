@@ -280,13 +280,14 @@ template <class P>
 }
 template [[host_name("jet_tgemm_q6_k_topk_narrow")]] [[kernel]] decltype(jet_tgemm_topk_narrow<JetPQ6_K>) jet_tgemm_topk_narrow<JetPQ6_K>;
 
+
 // ---- Fused full-vocab target LM head + per-tile argmax (eliminates s.logits DRAM traffic) ----
 // 0 JetLinearParams (M rows, N vocab, K hidden, in_stride), 1 x bf16[M, K], 2 packed w (Q6_K),
-// 3 partials JetHeadCandidate[M][grid.x]. threadgroups = (ceil(N / 32), ceil(M / 16)), 128 threads (4 simdgroups).
+// 3 partials JetHeadCandidate[M][grid.x]. threadgroups = (ceil(N / 32), ceil(M / 16)), 64 threads (2 simdgroups).
 // Uses the exact K/4 split of jet_tgemm_q6_k for bit-identical logits and maximum M5 occupancy, then reduces each
 // 32-column tile in registers via JetLane quad-shuffles (lowest token id wins ties).
 template <class P>
-[[kernel, max_total_threads_per_threadgroup(128)]] void jet_tgemm_argmax_partial(
+[[kernel, max_total_threads_per_threadgroup(64)]] void jet_tgemm_argmax_partial(
     constant JetLinearParams &p [[buffer(0)]],
     device const bfloat *x [[buffer(1)]],
     device const uchar *w [[buffer(2)]],
@@ -297,17 +298,17 @@ template <class P>
     uint sgs [[simdgroups_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]])
 {
-  threadgroup JetSums<16> part[3 * 32];
-  const uint n0 = group.x * JET_TILE_N, m0 = group.y * 16;
+  threadgroup JetSums<16> part[32];
+  const uint n0 = group.x * JET_TILE_N, m0 = group.y * 16u;
   if (n0 >= p.N || m0 >= p.M) return;
   const uint cols = min(JET_TILE_N, p.N - n0), rows = min(16u, p.M - m0);
   const ulong stride = p.in_stride;
   device const bfloat *first = x + m0 * stride;
   JetSums<16> sums;
   jet_packed_sums<P, 16, bfloat>([=](uint m) { return first + m * stride; }, rows,
-                                 w + ulong(group.x) * (p.K / 256) * P::RECORD,
-                                 jet_span(p.K / 64, sg, sgs) * 2, lane, sums);
-  if (sg != 0) part[(sg - 1) * 32 + lane] = sums;
+                                 w + ulong(group.x) * (p.K / 256u) * P::RECORD,
+                                 jet_span(p.K / 64u, sg, sgs) * 2u, lane, sums);
+  if (sg != 0) part[lane] = sums;
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (sg != 0) return;
   const JetLane at(lane);
@@ -320,8 +321,7 @@ template <class P>
 #pragma unroll
     for (uint half_c = 0; half_c < 2; ++half_c) {
       const uint q = 2u * half_c + hi;
-      float4 v = sums.v[q];
-      for (uint s = 1; s < sgs; ++s) v += part[(s - 1) * 32 + lane].v[q];
+      const float4 v = sgs > 1u ? (sums.v[q] + part[lane].v[q]) : sums.v[q];
       const uint c0 = at.x + 16u * half_c;
       const float vals[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
@@ -346,3 +346,68 @@ template <class P>
   }
 }
 template [[host_name("jet_tgemm_q6_k_argmax_partial")]] [[kernel]] decltype(jet_tgemm_argmax_partial<JetPQ6_K>) jet_tgemm_argmax_partial<JetPQ6_K>;
+
+// Native R=32 fused full-vocab target LM head + per-tile argmax (reads 417 MB output.weight ONCE for M=17..32!).
+template <class P>
+[[kernel, max_total_threads_per_threadgroup(64)]] void jet_tgemm_argmax_partial_batch(
+    constant JetLinearParams &p [[buffer(0)]],
+    device const bfloat *x [[buffer(1)]],
+    device const uchar *w [[buffer(2)]],
+    device JetHeadCandidate *partials [[buffer(3)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint2 grid [[threadgroups_per_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint sgs [[simdgroups_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]])
+{
+  threadgroup JetSums<32> part[32];
+  const uint n0 = group.x * JET_TILE_N, m0 = group.y * 32u;
+  if (n0 >= p.N || m0 >= p.M) return;
+  const uint cols = min(JET_TILE_N, p.N - n0), rows = min(32u, p.M - m0);
+  const ulong stride = p.in_stride;
+  device const bfloat *first = x + m0 * stride;
+  JetSums<32> sums;
+  jet_packed_sums<P, 32, bfloat>([=](uint m) { return first + m * stride; }, rows,
+                                 w + ulong(group.x) * (p.K / 256u) * P::RECORD,
+                                 jet_span(p.K / 64u, sg, sgs) * 2u, lane, sums);
+  if (sg != 0) part[lane] = sums;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sg != 0) return;
+  const JetLane at(lane);
+#pragma unroll
+  for (uint blk = 0; blk < 2; ++blk) {
+#pragma unroll
+    for (uint hi = 0; hi < 2; ++hi) {
+      const uint m = at.y + 8u * hi + 16u * blk;
+      if (m >= rows) continue;
+      float bv = -FLT_MAX;
+      uint bi = 0xffffffffu;
+#pragma unroll
+      for (uint half_c = 0; half_c < 2; ++half_c) {
+        const uint q = 4u * blk + 2u * half_c + hi;
+        const float4 v = sgs > 1u ? (sums.v[q] + part[lane].v[q]) : sums.v[q];
+        const uint c0 = at.x + 16u * half_c;
+        const float vals[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+          const uint c = c0 + j;
+          if (c < cols) {
+            const float fv = vals[j];
+            const uint id = n0 + c;
+            if (fv > bv || (fv == bv && id < bi)) { bv = fv; bi = id; }
+          }
+        }
+      }
+      const float v1 = simd_shuffle_xor(bv, 1);
+      const uint i1 = simd_shuffle_xor(bi, 1);
+      if (v1 > bv || (v1 == bv && i1 < bi)) { bv = v1; bi = i1; }
+      const float v8 = simd_shuffle_xor(bv, 8);
+      const uint i8 = simd_shuffle_xor(bi, 8);
+      if (v8 > bv || (v8 == bv && i8 < bi)) { bv = v8; bi = i8; }
+      if ((lane & 9u) == 0u) {
+        partials[ulong(m0 + m) * grid.x + group.x] = {bv, bi};
+      }
+    }
+  }
+}
+template [[host_name("jet_tgemm_q6_k_argmax_partial_batch")]] [[kernel]] decltype(jet_tgemm_argmax_partial_batch<JetPQ6_K>) jet_tgemm_argmax_partial_batch<JetPQ6_K>;

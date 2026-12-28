@@ -2,7 +2,7 @@
 // Continuous batching: one thread owns the engine, takes jobs from the server and gives each a slot.
 // Prompts are read together, a chunk at a time between decode steps, so running answers keep moving.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,6 +41,10 @@ struct Scheduler {
 
 /// Runs until every sender of `inbox` is gone and all jobs are answered.
 pub fn run(cfg: &JetConfig, inbox: mpsc::Receiver<Job>, ready: Arc<AtomicBool>) -> Result<(), String> {
+    run_with_active(cfg, inbox, ready, Arc::new(AtomicI64::new(0)))
+}
+
+pub fn run_with_active(cfg: &JetConfig, inbox: mpsc::Receiver<Job>, ready: Arc<AtomicBool>, http_active: Arc<AtomicI64>) -> Result<(), String> {
     let cat = gguf::load(&cfg.model_path)?;
     let tok = tokenizer::from_gguf(&cat)?;
     let mut stops: Vec<i64> = Vec::new();
@@ -63,7 +67,8 @@ pub fn run(cfg: &JetConfig, inbox: mpsc::Receiver<Job>, ready: Arc<AtomicBool>) 
     ready.store(true, Ordering::SeqCst);
     let mut open = true;
     while open || !s.active.is_empty() || !s.waiting.is_empty() {
-        if s.active.is_empty() && s.waiting.is_empty() {
+        let woke_idle = s.active.is_empty() && s.waiting.is_empty();
+        if woke_idle {
             match s.wait(&inbox) {
                 Some(job) => s.waiting.push(job),
                 None => {
@@ -77,6 +82,23 @@ pub fn run(cfg: &JetConfig, inbox: mpsc::Receiver<Job>, ready: Arc<AtomicBool>) 
                 Ok(job) => s.waiting.push(job),
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => open = false,
+            }
+        }
+        // Coalesce simultaneous burst arrivals into one prefill_batch (0 us wait for 1-stream).
+        if woke_idle && open {
+            let target = std::cmp::min(http_active.load(Ordering::SeqCst), cfg.max_concurrent) as usize;
+            if s.waiting.len() < target {
+                let deadline = Instant::now() + Duration::from_millis(2);
+                while s.waiting.len() < target && open && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_micros(150));
+                    while open {
+                        match inbox.try_recv() {
+                            Ok(job) => s.waiting.push(job),
+                            Err(mpsc::TryRecvError::Empty) => break,
+                            Err(mpsc::TryRecvError::Disconnected) => open = false,
+                        }
+                    }
+                }
             }
         }
         if let Err(e) = s.turn() {
@@ -232,7 +254,8 @@ impl Scheduler {
         }
         let wanted = job.request.max_tokens;
         let n = prompt.len() as i64;
-        let cached = self.engine()?.start(best, prompt, pictures, job.request.sampling.clone())?;
+        let limit = if wanted < 0 || wanted > room { room } else { wanted };
+        let cached = self.engine()?.start_with_limit(best, prompt, pictures, job.request.sampling.clone(), limit)?;
         self.active.push(Active {
             job: job,
             slot: best,
@@ -240,7 +263,7 @@ impl Scheduler {
             cached: cached,
             completion: 0,
             decode_passes: 0,
-            limit: if wanted < 0 || wanted > room { room } else { wanted },
+            limit: limit,
             decoding: false,
             text: Detokenizer::new(),
             started: Instant::now(),

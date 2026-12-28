@@ -1,8 +1,8 @@
 # Jet
 
-Native local LLM inference for M5 Macs at **308 tok/s in Python**, **680 tok/s refactoring Rust**, and **5,392 tok/s prefill** — from an **8.2 MB** install.
+Native local LLM inference for M5 Macs — **faster than Splash and llama.cpp on every measured workload**, from an **8.3 MB** install.
 
-**4.5× faster Python** and **9.6× faster code refactoring** than stock llama.cpp. **47% faster Python**, **33% faster Rust**, **2.3× faster startup**, and **39× smaller** than stock Splash. Zero Python, zero Node, zero runtime dependencies.
+**313.7 tok/s in Python** (4.5× llama.cpp, +49% vs. Splash), **287.1 tok/s in Rust** (4.1× llama.cpp, +40% vs. Splash), **689.3 tok/s refactoring Rust** (9.7× llama.cpp, +19% vs. Splash), **558.3 tok/s across 8 streams**, and **5,470 tok/s prefill** — with **2.2× faster startup** and a **39× smaller install** than Splash. Zero Python, zero Node, zero runtime dependencies.
 
 [Website](https://paretocybernetics.com/projects/jet/) · [Benchmarks](docs/benchmarks.md) · [Architecture](docs/architecture.md) · [Updates](docs/updates.md) · [Releases](https://github.com/michael-berardi/jet/releases) · [Changelog](CHANGELOG.md)
 
@@ -12,27 +12,27 @@ Jet is a native [Clack](https://github.com/michael-berardi/clack) engine with cu
 
 Apple M5 Max, 32-core GPU, 36 GB · Qwen4-35B-A3B · 32k context · 8 slots · greedy · three-run means. Jet and Splash draft with DFlash2; stock llama.cpp runs without a draft.
 
-| Workload | Jet 0.3.0 | Splash 1.9.0 | llama.cpp 1.2.0 |
+| Workload | Jet 0.4.0 | Splash 1.9.0 | llama.cpp 1.2.0 |
 |---|---:|---:|---:|
-| Python, tok/s | **308.0** | 210.0 | 69.0 |
-| Rust, tok/s | **271.9** | 205.0 | 69.3 |
-| Prose, tok/s | 170.7 | **173.4** | 69.0 |
-| Rust refactor, tok/s | **680.1** | 579.0 | 71.1 |
-| Four streams total, tok/s | **390.5** | 364.0 | 154.0 |
-| Eight streams total, tok/s | 517.9 | **556.0** | 207.0 |
-| Prompt (3.3k), tok/s | **5,391.9** | 4,636.0 | 1,503.0 |
-| Prompt (6.8k), tok/s | **5,347.1** | 4,579.0 | Context limit |
-| First text, ms | **40.4** | 43.5 | 159.0 |
-| Startup to ready, s | **5.2** | 12.0 | 14.0 |
-| Install size, MB | **8.2** | 322.0 | 23.3 |
+| Python, tok/s | **313.7** | 210.0 | 69.0 |
+| Rust, tok/s | **287.1** | 205.0 | 69.3 |
+| Prose, tok/s | **174.1** | 173.4 | 69.0 |
+| Rust refactor, tok/s | **689.3** | 579.0 | 71.1 |
+| Four streams total, tok/s | **395.8** | 364.0 | 154.0 |
+| Eight streams total, tok/s | **558.3** | 556.0 | 207.0 |
+| Prompt (3.3k), tok/s | **5,470.2** | 4,636.0 | 1,503.0 |
+| Prompt (6.8k), tok/s | **5,374.2** | 4,579.0 | Context limit |
+| First text, ms | **40.5** | 43.5 | 159.0 |
+| Startup to ready, s | **5.4** | 12.0 | 14.0 |
+| Install size, MB | **8.3** | 322.0 | 23.3 |
 
-[Full results, 0.3.0 vs. 0.2.0 gains, and reproduction steps](docs/benchmarks.md).
+[Full results, release progression, and reproduction steps](docs/benchmarks.md).
 
 ## Why Jet
 
-- **Exact speculation.** A DFlash2 draft tree and n-gram suffix lookup propose tokens; the target model verifies every one. Greedy output is bit-identical with drafting on and off, including across the 512-token split-K and 2,052-token sparse attention transitions.
+- **Exact speculation.** A DFlash2 draft tree and n-gram suffix lookup propose tokens; the target model verifies every one. Greedy output is bit-identical with drafting on and off, including across the 512-token split-K, 2,052-token sparse attention, and 4,096-token KV growth transitions.
 - **Full GPU sampling.** Repetition, frequency, and presence penalties, `min_p`, and pure `top_p` all run on the GPU so standard client presets keep full DFlash2 speed.
-- **Fast under concurrency.** Continuous batching shares Metal 4 passes across active streams with fused MoE routing, fused greedy LM head argmax, and private GPU state snapshots.
+- **Fast under concurrency.** Continuous batching shares single-tile Metal 4 passes across active streams with straggler-balanced verification, fused single-dispatch MoE, fused Q6_K LM head argmax, and dynamic per-slot KV allocation.
 - **Vision, tools, and reasoning.** Add the Qwen4 vision projector for images; tool calls and reasoning stream natively in OpenAI and Anthropic formats.
 
 ## Install

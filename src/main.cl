@@ -15,7 +15,7 @@ mod scheduler;
 mod update;
 
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use chat::{ChatRequest, ContentPart, Message};
@@ -89,9 +89,11 @@ fn serve(args: &Vec<String>) -> Result<(), String> {
     let listener = server::bind(&cfg)?;
     let (jobs, inbox) = mpsc::channel::<Job>();
     let ready = Arc::new(AtomicBool::new(false));
+    let http_active = Arc::new(AtomicI64::new(0));
     let engine_cfg = cfg.clone();
     let engine_ready = ready.clone();
-    let engine = std::thread::spawn(move || scheduler::run(&engine_cfg, inbox, engine_ready));
+    let engine_active = http_active.clone();
+    let engine = std::thread::spawn(move || scheduler::run_with_active(&engine_cfg, inbox, engine_ready, engine_active));
     // Without its engine the server can only fail requests: whatever way that thread ends, the process ends with it.
     let engine_up = ready.clone();
     let _watcher = std::thread::spawn(move || {
@@ -105,7 +107,7 @@ fn serve(args: &Vec<String>) -> Result<(), String> {
         std::process::exit(1);
     });
     eprintln!("jet: listening on http://{}:{}", cfg.host, cfg.port);
-    server::serve(listener, cfg, jobs, ready)
+    server::serve_with_active(listener, cfg, jobs, ready, http_active)
 }
 
 /// An image file as the URL that a request would have it in.

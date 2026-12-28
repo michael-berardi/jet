@@ -644,8 +644,8 @@ inline void jet_qsa_attend(
             for (uint i = 0; i < pages; ++i) sum += added[i][tid];
             sums[tid] = sum;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
 #pragma clang loop unroll(full)
     for (ushort e = 0; e < Elements; e += 4) {
@@ -787,6 +787,7 @@ inline void jet_qsa_merge_head(device const float *parts, device const bfloat *q
 struct JetQsaLane {
     uint row, rows, pos_start, kv_len, sparse_on;
     uint block_row;  // of its first block position
+    uint kv_cap, _pad;
     device void *keys, *values;
     device float *key_scale, *value_scale;
     device uchar *key_block_scale, *value_block_scale;
@@ -799,6 +800,7 @@ inline JetQsaParams jet_qsa_lane_params(JetQsaParams p, constant JetQsaLane &l) 
     p.kv_len = l.kv_len;
     p.sparse_on = l.sparse_on;
     p.slot_id = 0;
+    p.max_ctx = l.kv_cap;
     return p;
 }
 // The lane of row `row` of that count, which becomes the row within the lane. Extra(l): what l has beyond its rows.
@@ -922,7 +924,7 @@ kernel void jet_qsa_indexer_select_lanes_t(
                 bfloat4(jet_qsa_index_unit(sum * 0.25f, ((device const float4 *)knorm)[lane], c, s, p.eps, lane));
         }
     }
-    jet_qsa_indexer_row<Tree>(idx_q + at * p.idx_heads * p.idx_dim, l.index_blocks, scratch + at * (p.max_ctx / 4),
+    jet_qsa_indexer_row<Tree>(idx_q + at * p.idx_heads * p.idx_dim, l.index_blocks, scratch + at * (params.max_ctx / 4),
                         lists + at * (p.top_blocks + 2), p, row, tid, tgs, lane, sg, nsg, bins, parts, q,
                         shared_prefix, shared_remaining, path.rows, path_keys);
 }
@@ -1068,7 +1070,7 @@ struct JetIndexNorm { device const float4 *weights; };
         return;
     }
     const bool value = group.x >= p.kv_heads;
-    const ulong head = ulong(group.x % p.kv_heads) * p.max_ctx;
+    const ulong head = ulong(group.x % p.kv_heads) * l.kv_cap;
     device uint *data = (device uint *)(value ? l.values : l.keys);
     device float *scale = (value ? l.value_scale : l.key_scale) + head;
     if (p.kv_format == 0) compact((device uint4 *)data + head * 32, 32);

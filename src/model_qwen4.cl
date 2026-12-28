@@ -29,13 +29,15 @@ const PLE_LAYER: usize = 1;
 const SPLITS: [usize; 2] = [6, 20];
 const TOP_BLOCKS: i64 = 512;
 const VERIFY_ROWS: i64 = 16;
+/// Initial per-slot KV capacity; grows dynamically up to `kv_ctx` when a slot needs longer context.
+const INITIAL_KV_CAP: i64 = 4096;
 /// The most rows of all sequences of a decode pass together, and those each may always have.
 const BATCH_ROWS: i64 = 64;
 const BATCH_BLOCK: i64 = 8;
 /// What a decode pass costs before its first drafted row, in rows: by itself, and for each sequence. Measured on prose,
 /// code and technical text; less than the time says, as unlikely drafts are accepted less often than they claim.
 const PASS_ROWS: f64 = 6.0;
-const LANE_ROWS: f64 = 6.0;
+const LANE_ROWS: f64 = 3.0;
 /// The most rows of a pass over prompts: long passes are faster, but hold up the answers that are being written.
 const CHUNK_ROWS: i64 = 1024;
 const BUSY_CHUNK_ROWS: i64 = 512;
@@ -100,6 +102,9 @@ const MOE_FLAGS: i64 = 11;
 /// fp32 sums, so that a row's result does not depend on the number of rows (up to VERIFY_ROWS). Plain experts only.
 const MOE_EXACT: i64 = 16;
 const MOE_INT8: i64 = 32;
+const MOE_FUSED: i64 = 64;
+/// Up to this many rows, fused MoE replaces gate_up_split + shared_down + down_split + combine with one dispatch.
+const FUSED_MOE_ROWS: i64 = 10;
 /// Up to this many rows are routed to their experts in a single dispatch.
 const ROUTE_ROWS: i64 = 64;
 /// Up to this many, that dispatch also multiplies by the router.
@@ -129,14 +134,12 @@ const NARROW_VOCAB: i64 = 96064;
 const NARROW_MISSES: usize = 2;
 const NARROW_WINDOW: usize = 64;
 /// Up to this many rows get their logits and candidates in a single dispatch, if the output matrix is packed q6_k.
-const NARROW_TOPK_ROWS: i64 = 8;
 /// Candidates per shard of the draft's logits.
 const DRAFT_TOP_K: i64 = 16;
 
 // Phases of a pass, for JET_PROFILE.
 const PHASES: [&str; 9] = ["n-grams", "replay", "hyper", "gdn", "qsa", "moe", "head", "draft context", "draft"];
 const NGRAMS: i64 = 0;
-const REPLAY: i64 = 1;
 const HYPER: i64 = 2;
 const GDN: i64 = 3;
 const QSA: i64 = 4;
@@ -240,12 +243,12 @@ struct Pipelines {
     rmsnorm: i64,
     argmax: i64,
     head_argmax_partial: i64,
+    head_argmax_partial_batch: i64,
     argmax_partials: i64,
     penalties: i64,
     shard_topk: i64,
     shard_topk_full: i64,
     shard_topk_narrow: i64,
-    head_topk_narrow: i64,
     topkp_full: i64,
     hc_norm: i64,
     hc_low: i64,
@@ -255,6 +258,7 @@ struct Pipelines {
     hc_down: i64,
     hc_reduce: i64,
     hc_up: i64,
+    hc_up_wide: i64,
     hc_factors_int8: i64,
     hc_down_int8: i64,
     hc_down_int8_split: i64,
@@ -316,11 +320,14 @@ struct Gpu {
     prefill: Vec<i64>,
     shared_gate_up: Vec<i64>,
     shared_down: Vec<i64>,
+    shared_gate_up_batch: Vec<i64>,
+    shared_down_batch: Vec<i64>,
     gate_up: Vec<i64>,
     down: Vec<i64>,
     /// The same for up to VERIFY_ROWS rows, packed experts only.
     gate_up_split: Vec<i64>,
     down_split: Vec<i64>,
+    fused_moe: HashMap<(i64, i64), i64>,
     /// The same for inputs rounded to int8.
     int8: Vec<i64>,
     int8_shared_gate_up: i64,
@@ -392,11 +399,23 @@ impl Gpu {
                 self.int8_down[d] = self.pipeline(&format!("jet_tmoe_down_int8_{}", format_name(down.ty)))?;
             }
         }
+        if gate.packed && down.packed && shared.packed && shared.ty == Q8_0 {
+            let key = (gate.ty, down.ty);
+            if !self.fused_moe.contains_key(&key) {
+                let name = format!("jet_tmoe_fused_{}_{}", format_name(gate.ty), format_name(down.ty));
+                let id = ffi::m4_get_pipeline(self.ctx, &name);
+                self.fused_moe.insert(key, if id > 0 { id } else { 0 });
+            }
+        }
         let s = shared.kind();
         if self.shared_down[s] == 0 {
             let stem = if shared.packed { "jet_tmoe_shared" } else { "jet_moe_shared" };
             self.shared_gate_up[s] = self.pipeline(&format!("{}_gate_up_{}", stem, format_name(shared.ty)))?;
             self.shared_down[s] = self.pipeline(&format!("{}_down_{}", stem, format_name(shared.ty)))?;
+            if shared.packed {
+                self.shared_gate_up_batch[s] = self.pipeline(&format!("jet_tmoe_shared_gate_up_batch_{}", format_name(shared.ty)))?;
+                self.shared_down_batch[s] = self.pipeline(&format!("jet_tmoe_shared_down_batch_{}", format_name(shared.ty)))?;
+            }
         }
         Ok(())
     }
@@ -1111,8 +1130,8 @@ struct Scratch {
     qkv: Buf,
     /// Convolved q, k and v of a prompt chunk.
     y: Buf,
-    /// Raw betas and alphas: one area per layer for up to `batch` rows, or one for a prompt chunk.
-    gates: Buf,
+    /// Raw betas and alphas (double-buffered so replay overlaps w.gates + w.qkvz).
+    gates: [Buf; 2],
     /// Unit keys and queries, and the solved updates, of every 16 rows of a prompt chunk.
     gdn_keys: Buf,
     gdn_solutions: Buf,
@@ -1157,6 +1176,7 @@ struct Scratch {
 // ---- Sequences ----
 
 struct SlotBuffers {
+    kv_cap: i64,
     kv: Buf,
     kv_scale: Buf,
     kv_block_scale: Buf,
@@ -1252,6 +1272,10 @@ struct Slot {
     index_row: i64,
     /// Length of the prompt that `saved_*` belongs to, 0 for none.
     saved: usize,
+    /// Whether QSA sparse indexer keys are maintained for this slot.
+    indexed: bool,
+    /// Exponential moving average of kept tokens per decode pass.
+    ema_kept: f64,
 }
 
 /// A sequence kept only the first `kept` rows of the last pass: its recurrent state must advance again over those.
@@ -1379,6 +1403,7 @@ pub struct Engine {
     s: Scratch,
     slots: Vec<Slot>,
     pending: Vec<Pending>,
+    gates_at: usize,
     pending_blits: Vec<PendingBlit>,
     zero_state_ready: bool,
     /// Tokens of the prompt chunk that follows the next pass, and the two before them.
@@ -1427,8 +1452,14 @@ fn load_hyper(src: &mut Source, gpu: &mut Gpu, stem: &str, inject: bool) -> Resu
     let norm = src.vector(gpu, &format!("{}_norm.weight", stem), WIDTH, F32)?;
     let up_name = format!("{}_up.weight", stem);
     if !inject {
+        let down_name = format!("{}_down.weight", stem);
+        if src.find(&down_name, RANK, WIDTH)?.ty == Q8_0 && src.find(&up_name, WIDTH, RANK)?.ty == Q8_0 {
+            let down = src.aligned(&down_name, RANK, WIDTH)?;
+            let up = src.aligned(&up_name, WIDTH, RANK)?;
+            return Ok(Hyper { norm: norm, inject: norm, down: down, up: up, fused: true });
+        }
         let up = src.plain_weight(gpu, &up_name, WIDTH, RANK)?;
-        let down = src.plain_weight(gpu, &format!("{}_down.weight", stem), RANK, WIDTH)?;
+        let down = src.plain_weight(gpu, &down_name, RANK, WIDTH)?;
         return Ok(Hyper { norm: norm, inject: norm, down: down, up: up, fused: false });
     }
     let down_name = format!("{}_down_inject.weight", stem);
@@ -1737,7 +1768,7 @@ fn allocate_scratch(gpu: &Gpu, chunk: i64, batch: i64, vocab: i64, kv_ctx: i64) 
         alpha: prows(16)?,
         qkv: prows(GDN_WIDTH * 2)?,
         y: prows(WIDTH * 2)?,
-        gates: gpu.alloc(stash * GATES * 2, true)?,
+        gates: [gpu.alloc(stash * GATES * 2, true)?, gpu.alloc(stash * GATES * 2, true)?],
         gdn_keys: gpu.alloc(blocks * 131072, true)?,
         gdn_solutions: gpu.alloc(blocks * 67584, true)?,
         mixed: prows(4096 * 2)?,
@@ -1814,10 +1845,13 @@ impl Engine {
             prefill: none.clone(),
             shared_gate_up: none.clone(),
             shared_down: none.clone(),
+            shared_gate_up_batch: none.clone(),
+            shared_down_batch: none.clone(),
             gate_up: none.clone(),
             down: none.clone(),
             gate_up_split: none.clone(),
             down_split: none.clone(),
+            fused_moe: HashMap::new(),
             int8: none.clone(),
             int8_shared_gate_up: 0,
             int8_shared_down: 0,
@@ -1838,12 +1872,12 @@ impl Engine {
         let _ = ffi::m4_precompile_pipelines(ctx, concat!(
             "jet_quant_act_int8,jet_tmoe_shared_gate_up_int8_q8_0,jet_tmoe_shared_down_int8_q8_0,",
             "jet_embed_gather_hc_init,jet_row_copy_vec4,jet_rmsnorm_bf16,jet_argmax_vocab,jet_apply_penalties,",
-            "jet_sample_shard_topk,jet_sample_shard_topk_full,jet_sample_shard_topk_narrow,jet_tgemm_q6_k_topk_narrow,",
+            "jet_sample_shard_topk,jet_sample_shard_topk_full,jet_sample_shard_topk_narrow,",
             "jet_sample_topkp_full,jet_hc_norm_combine,jet_hc_low_silu,jet_hc_mix_apply_bf16,jet_hc_final_collapse_bf16,",
-            "jet_hc_combine,jet_hc_down_aligned_q8_0,jet_hc_down_reduce_silu,jet_hc_up_mix_aligned_q8_0,",
+            "jet_hc_combine,jet_hc_down_aligned_q8_0,jet_hc_down_reduce_silu,jet_hc_up_mix_aligned_q8_0,jet_hc_up_mix_wide_q8_0,",
             "jet_hc_norm_factors_int8,jet_hc_down_int8_q8_0,jet_hc_down_int8_split_q8_0,jet_hc_up_mix_int8_q8_0,",
             "jet_ple_dequant_rows,jet_ple_gate,jet_ple_gate_conv_inject,jet_ple_gate_conv_inject_tree,",
-            "jet_gdn_conv_silu_prefill,jet_gdn_conv_decode_lanes,jet_gdn_conv_decode_tree_lanes,jet_gdn_prefill_solve,",
+            "jet_gdn_conv_silu_prefill,jet_gdn_conv_decode_lanes,jet_gdn_conv_decode_tree_lanes,jet_gdn_conv_decode_lanes_bf16,jet_gdn_conv_decode_tree_lanes_bf16,jet_gdn_prefill_solve,",
             "jet_gdn_prefill_scan,jet_qsa_qkv_prep_lanes_fused,jet_qsa_indexer_prep_lanes,jet_qsa_indexer_select_lanes,",
             "jet_qsa_indexer_select_tree_lanes,jet_qsa_decode_attn_lanes,jet_qsa_decode_attn_tree_lanes,",
             "jet_qsa_decode_attn_splitk_lanes,jet_qsa_decode_attn_tree_splitk_lanes,jet_qsa_decode_splitk_merge_lanes,",
@@ -1851,7 +1885,7 @@ impl Engine {
             "jet_tmoe_router_and_route,jet_moe_topk,jet_tmoe_topk,jet_moe_group,jet_moe_combine,",
             "jet_repack_q8_0,jet_repack_q4_0,jet_repack_q6_k,jet_repack_iq4_xs,jet_repack_iq3_xxs,",
             "jet_repack_q8_to_q4_0,jet_repack_f32_to_bf16,jet_hc_repack_q8_0,",
-            "jet_tgemm_q6_k_argmax_partial,jet_argmax_partials,jet_dflash_tgate_up_swiglu_q4_0,",
+            "jet_tgemm_q6_k_argmax_partial,jet_tgemm_q6_k_argmax_partial_batch,jet_argmax_partials,jet_dflash_tgate_up_swiglu_q4_0,jet_tmoe_shared_gate_up_batch_q8_0,jet_tmoe_shared_down_batch_q8_0,",
             "jet_tgemv_q8_0,jet_tgemm_q8_0,jet_tgemm_narrow_q8_0,jet_tprefill_q8_0,jet_tprefill_int8_q8_0,",
             "jet_tgemv_q4_0,jet_tgemm_q4_0,jet_tgemm_narrow_q4_0,jet_tprefill_q4_0,jet_tprefill_int8_q4_0,",
             "jet_tgemv_q6_k,jet_tgemm_q6_k,jet_tprefill_q6_k,",
@@ -1876,12 +1910,12 @@ impl Engine {
             rmsnorm: gpu.pipeline("jet_rmsnorm_bf16")?,
             argmax: gpu.pipeline("jet_argmax_vocab")?,
             head_argmax_partial: gpu.pipeline("jet_tgemm_q6_k_argmax_partial")?,
+            head_argmax_partial_batch: gpu.pipeline("jet_tgemm_q6_k_argmax_partial_batch")?,
             argmax_partials: gpu.pipeline("jet_argmax_partials")?,
             penalties: gpu.pipeline("jet_apply_penalties")?,
             shard_topk: gpu.pipeline("jet_sample_shard_topk")?,
             shard_topk_full: gpu.pipeline("jet_sample_shard_topk_full")?,
             shard_topk_narrow: gpu.pipeline("jet_sample_shard_topk_narrow")?,
-            head_topk_narrow: gpu.pipeline("jet_tgemm_q6_k_topk_narrow")?,
             topkp_full: gpu.pipeline("jet_sample_topkp_full")?,
             hc_norm: gpu.pipeline("jet_hc_norm_combine")?,
             hc_low: gpu.pipeline("jet_hc_low_silu")?,
@@ -1891,6 +1925,7 @@ impl Engine {
             hc_down: gpu.pipeline("jet_hc_down_aligned_q8_0")?,
             hc_reduce: gpu.pipeline("jet_hc_down_reduce_silu")?,
             hc_up: gpu.pipeline("jet_hc_up_mix_aligned_q8_0")?,
+            hc_up_wide: gpu.pipeline("jet_hc_up_mix_wide_q8_0")?,
             hc_factors_int8: gpu.pipeline("jet_hc_norm_factors_int8")?,
             hc_down_int8: gpu.pipeline("jet_hc_down_int8_q8_0")?,
             hc_down_int8_split: gpu.pipeline("jet_hc_down_int8_split_q8_0")?,
@@ -1900,8 +1935,8 @@ impl Engine {
             ple_inject: gpu.pipeline("jet_ple_gate_conv_inject")?,
             ple_inject_tree: gpu.pipeline("jet_ple_gate_conv_inject_tree")?,
             conv_prefill: gpu.pipeline("jet_gdn_conv_silu_prefill")?,
-            gdn_lanes: gpu.pipeline("jet_gdn_conv_decode_lanes")?,
-            gdn_tree: gpu.pipeline("jet_gdn_conv_decode_tree_lanes")?,
+            gdn_lanes: gpu.pipeline(if cfg.state_format == StateFormat::Bf16 { "jet_gdn_conv_decode_lanes_bf16" } else { "jet_gdn_conv_decode_lanes" })?,
+            gdn_tree: gpu.pipeline(if cfg.state_format == StateFormat::Bf16 { "jet_gdn_conv_decode_tree_lanes_bf16" } else { "jet_gdn_conv_decode_tree_lanes" })?,
             gdn_solve: gpu.pipeline("jet_gdn_prefill_solve")?,
             gdn_scan: gpu.pipeline("jet_gdn_prefill_scan")?,
             qkv_lanes: gpu.pipeline("jet_qsa_qkv_prep_lanes_fused")?,
@@ -1996,6 +2031,8 @@ impl Engine {
                 conv_row: 0,
                 index_row: 0,
                 saved: 0,
+                indexed: false,
+                ema_kept: 16.0,
             });
         }
         let eyes = if cfg.mmproj_path.is_empty() { None } else { Some(VisionEncoder::load(ctx, &cfg.mmproj_path)?) };
@@ -2023,6 +2060,7 @@ impl Engine {
             s: s,
             slots: slots,
             pending: Vec::new(),
+            gates_at: 0,
             pending_blits: Vec::new(),
             zero_state_ready: false,
             ahead: None,
@@ -2147,7 +2185,8 @@ impl Engine {
             return Ok(());
         }
         let g = &self.gpu;
-        let entries = self.qsa.len() as i64 * 2 * self.kv_ctx * 2;
+        let kv_cap = std::cmp::min(self.kv_ctx, INITIAL_KV_CAP);
+        let entries = self.qsa.len() as i64 * 2 * kv_cap * 2;
         let gdn = self.gdn.len() as i64;
         let state = gdn * self.state_bytes();
         let conv = gdn * (3 + VERIFY_ROWS) * WIDTH * 2;
@@ -2155,8 +2194,9 @@ impl Engine {
         let ring = if self.draft.is_some() { DRAFT_LAYERS as i64 * 2 * DRAFT_WINDOW * 128 * 2 } else { 256 };
         let qsa = self.qsa.len() as i64;
         let index_tail = qsa * (3 + VERIFY_ROWS) * 256;
-        let index_blocks = qsa * (self.kv_ctx / 4) * 256;
+        let index_blocks = qsa * (kv_cap / 4) * 256;
         let bufs = SlotBuffers {
+            kv_cap: kv_cap,
             kv: g.alloc(entries * self.kv_entry_bytes(), true)?,
             kv_scale: g.alloc(if self.kv_format == 0 { 256 } else { entries * 4 }, true)?,
             kv_block_scale: g.alloc(if self.kv_format == 2 { entries * 16 } else { 256 }, true)?,
@@ -2181,6 +2221,78 @@ impl Engine {
 
     fn bufs(&self, slot: usize) -> &SlotBuffers {
         self.slots[slot].bufs.as_ref().expect("the sequence is open")
+    }
+
+    /// Grows a slot's QSA KV cache and sparse indexer blocks on demand up to `self.kv_ctx`.
+    fn ensure_kv_cap(&mut self, slot: usize, needed: i64) -> Result<(), String> {
+        let old_cap = self.bufs(slot).kv_cap;
+        if needed <= old_cap || old_cap >= self.kv_ctx {
+            return Ok(());
+        }
+        let new_cap = std::cmp::min(self.kv_ctx, std::cmp::max(old_cap * 2, ceil_div(needed, 64) * 64));
+        let qsa = self.qsa.len() as i64;
+        let new_entries = qsa * 2 * new_cap * 2;
+        let entry = self.kv_entry_bytes();
+        let new_kv = self.gpu.alloc(new_entries * entry, true)?;
+        let new_kv_scale = self.gpu.alloc(if self.kv_format == 0 { 256 } else { new_entries * 4 }, true)?;
+        let new_kv_block_scale = self.gpu.alloc(if self.kv_format == 2 { new_entries * 16 } else { 256 }, true)?;
+        let new_index_blocks = self.gpu.alloc(qsa * (new_cap / 4) * 256, true)?;
+        let used = std::cmp::max(self.slots[slot].tokens.len(), self.slots[slot].saved) as i64;
+        let old_kv = self.bufs(slot).kv;
+        let old_kv_scale = self.bufs(slot).kv_scale;
+        let old_kv_block_scale = self.bufs(slot).kv_block_scale;
+        let old_index_blocks = self.bufs(slot).index_blocks;
+        let ctx = self.gpu.ctx;
+        if used > 0 {
+            ffi::m4_commit_residency(ctx);
+            if ffi::m4_cmd_begin(ctx) != 0 {
+                return Err("cannot start KV growth copy".to_string());
+            }
+            for q in 0..qsa {
+                for kv_kind in 0..2 {
+                    for h in 0..2 {
+                        let old_e = ((q * 2 + kv_kind) * 2 + h) * old_cap;
+                        let new_e = ((q * 2 + kv_kind) * 2 + h) * new_cap;
+                        if ffi::m4_cmd_copy(ctx, old_kv.id, old_e * entry, new_kv.id, new_e * entry, used * entry) != 0 {
+                            return Err("cannot copy KV cache during growth".to_string());
+                        }
+                        if self.kv_format != 0 {
+                            if ffi::m4_cmd_copy(ctx, old_kv_scale.id, old_e * 4, new_kv_scale.id, new_e * 4, used * 4) != 0 {
+                                return Err("cannot copy KV scales during growth".to_string());
+                            }
+                        }
+                        if self.kv_format == 2 {
+                            if ffi::m4_cmd_copy(ctx, old_kv_block_scale.id, old_e * 16, new_kv_block_scale.id, new_e * 16, used * 16) != 0 {
+                                return Err("cannot copy KV block scales during growth".to_string());
+                            }
+                        }
+                    }
+                }
+                let used_blocks = used / 4;
+                if used_blocks > 0 {
+                    if ffi::m4_cmd_copy(ctx, old_index_blocks.id, q * (old_cap / 4) * 256, new_index_blocks.id, q * (new_cap / 4) * 256, used_blocks * 256) != 0 {
+                        return Err("cannot copy QSA index blocks during growth".to_string());
+                    }
+                }
+            }
+            if ffi::m4_cmd_commit_and_wait(ctx) < 0 {
+                return Err("KV growth copy failed".to_string());
+            }
+        }
+        {
+            let b = self.slots[slot].bufs.as_mut().expect("the sequence is open");
+            b.kv_cap = new_cap;
+            b.kv = new_kv;
+            b.kv_scale = new_kv_scale;
+            b.kv_block_scale = new_kv_block_scale;
+            b.index_blocks = new_index_blocks;
+        }
+        ffi::m4_free_buffer(ctx, old_kv.id);
+        ffi::m4_free_buffer(ctx, old_kv_scale.id);
+        ffi::m4_free_buffer(ctx, old_kv_block_scale.id);
+        ffi::m4_free_buffer(ctx, old_index_blocks.id);
+        ffi::m4_commit_residency(ctx);
+        Ok(())
     }
 
     /// An image file as part of a prompt.
@@ -2281,8 +2393,19 @@ impl Engine {
     pub fn start(
         &mut self, slot: usize, prompt: Vec<i64>, pictures: Vec<Picture>, params: SamplingParams,
     ) -> Result<i64, String> {
+        let limit = self.max_ctx;
+        self.start_with_limit(slot, prompt, pictures, params, limit)
+    }
+
+    pub fn start_with_limit(
+        &mut self, slot: usize, prompt: Vec<i64>, pictures: Vec<Picture>, params: SamplingParams, limit: i64,
+    ) -> Result<i64, String> {
         self.open_slot(slot)?;
-        let keep = self.reusable(slot, &prompt, &pictures);
+        let needs_index = (prompt.len() as i64 + limit + VERIFY_ROWS) / 4 > TOP_BLOCKS;
+        let mut keep = self.reusable(slot, &prompt, &pictures);
+        if keep > 0 && needs_index && !self.slots[slot].indexed {
+            keep = 0;
+        }
         let mut pictures = pictures;
         self.encode_pictures(&mut pictures, keep as i64)?;
         self.forget_pictures(slot);
@@ -2292,6 +2415,8 @@ impl Engine {
             if keep == 0 { self.clear(slot)?; } else { self.restore(slot)?; }
         }
         let s = &mut self.slots[slot];
+        if keep == 0 { s.indexed = needs_index; }
+        s.ema_kept = 16.0;
         s.tokens.truncate(keep);
         if keep == 0 { s.lookup.clear() } else { s.lookup.truncate(keep) }
         s.prompt = prompt;
@@ -2482,7 +2607,7 @@ impl Engine {
         let mut chunk = next_chunk;
         if !busy && slots.len() == 1 {
             let s = &self.slots[slots[0]];
-            if s.tokens.is_empty() && s.prompt.len() as i64 > 512 {
+            if s.tokens.is_empty() && s.prompt.len() as i64 > 1024 {
                 chunk = std::cmp::min(chunk, 512);
             }
         }
@@ -2520,6 +2645,10 @@ impl Engine {
                 let to = std::cmp::min(prompt.len(), from + next_chunk as usize);
                 self.ahead = Some((prompt[from..to].to_vec(), prompt[from - 2], prompt[from - 1]));
             }
+        }
+        for seg in segs.iter() {
+            let need = std::cmp::max(seg.pos + seg.rows(), self.slots[seg.slot].prompt.len() as i64) + VERIFY_ROWS;
+            self.ensure_kv_cap(seg.slot, need)?;
         }
         let modes: Vec<Choice> = segs.iter().map(|seg| self.slot_choice(seg.slot)).collect();
         self.forward(&segs)?;
@@ -2568,6 +2697,9 @@ impl Engine {
             row += n;
             block += segs[segs.len() - 1].blocks();
         }
+        for seg in segs.iter() {
+            self.ensure_kv_cap(seg.slot, seg.pos + seg.rows() + VERIFY_ROWS)?;
+        }
 
         let modes: Vec<Choice> = segs.iter().map(|seg| self.slot_choice(seg.slot)).collect();
         self.forward(&segs)?;
@@ -2588,7 +2720,9 @@ impl Engine {
             }
 
             self.keep(seg, &path);
-            self.slots[seg.slot].next = fresh[fresh.len() - 1];
+            let s_slot = &mut self.slots[seg.slot];
+            s_slot.ema_kept = s_slot.ema_kept * 0.70 + path.len() as f64 * 0.30;
+            s_slot.next = fresh[fresh.len() - 1];
             self.graft_lookup(seg.slot, &segs);
             self.fetch_next(seg.slot)?;
             self.stats.passes += 1;
@@ -2606,7 +2740,8 @@ impl Engine {
         for seg in segs.iter() {
             rows += self.slots[seg.slot].proposals.len();
         }
-        let room = (self.batch as usize).saturating_sub(rows);
+        let max_rows = if segs.len() >= 3 { std::cmp::min(self.batch as usize, VERIFY_ROWS as usize) } else { self.batch as usize };
+        let room = max_rows.saturating_sub(rows);
         let single = segs.len() == 1;
         let s = &mut self.slots[slot];
         let cap = if single { (VERIFY_ROWS - 1) as usize } else { LOOKUP_ROWS };
@@ -2623,10 +2758,7 @@ impl Engine {
             let (base_p, decay) = if match_len >= 5 { (0.88, 0.96) } else { (0.65, 0.90) };
             lookup::graft_priority(&mut s.proposals, &mut s.parents, &mut s.proposal_odds, &found, base_p, decay, most);
         } else if single {
-            lookup::graft(&mut s.proposals, &mut s.parents, &found, most);
-            while s.proposal_odds.len() < s.proposals.len() {
-                s.proposal_odds.push(0.45);
-            }
+            // Require 4+-gram matches on single-stream decode so spurious 3-grams do not bloat prose MoE batches.
         } else if room > 0 {
             let multi_most = std::cmp::min(s.proposals.len() + std::cmp::min(room, 2), cap);
             lookup::graft(&mut s.proposals, &mut s.parents, &found, multi_most);
@@ -2737,26 +2869,6 @@ impl Engine {
 
     // ---- Recording ----
 
-    /// Advances the state of sequences that kept part of the last pass.
-    fn encode_pending(&mut self) -> bool {
-        let pending = self.pending.clone();
-        self.pending.clear();
-        if pending.is_empty() {
-            return false;
-        }
-        let mut lanes: Vec<(usize, i64, i64)> = Vec::new();
-        for p in pending.iter() {
-            lanes.push((p.slot, p.row, p.kept));
-        }
-        for g in 0..self.gdn.len() {
-            self.encode_gdn_lanes(g, &lanes, true, true, false);
-        }
-        for p in pending.iter() {
-            self.slots[p.slot].state_at = 1 - self.slots[p.slot].state_at;
-        }
-        true
-    }
-
     /// Where GDN layer `g` keeps the betas and alphas of a pass's rows.
     fn stash_row(&self, g: usize, row: i64, decode: bool) -> i64 {
         if decode { g as i64 * self.batch + row } else { row }
@@ -2774,9 +2886,10 @@ impl Engine {
             let s = &self.slots[*slot];
             let from = if again { 0 } else { s.conv_row };
             table.push((*row | *rows << 32) as u64);
-            let input = if s.tokens.is_empty() { self.s.zero_state } else { b.state[s.state_at].at(state) };
+            let st_in = if again { 1 - s.state_at } else { s.state_at };
+            let input = if !again && s.tokens.is_empty() { self.s.zero_state } else { b.state[st_in].at(state) };
             table.push(ffi::m4_gpu_address(ctx, input.id, input.off));
-            table.push(ffi::m4_gpu_address(ctx, b.state[1 - s.state_at].id, state));
+            table.push(ffi::m4_gpu_address(ctx, b.state[1 - st_in].id, state));
             table.push(ffi::m4_gpu_address(ctx, b.conv[s.conv_at].id, conv + from * WIDTH * 2));
             table.push(ffi::m4_gpu_address(ctx, b.conv[1 - s.conv_at].id, conv));
         }
@@ -2794,7 +2907,8 @@ impl Engine {
         gpu.set(if tree { self.pso.gdn_tree } else { self.pso.gdn_lanes });
         gpu.bind(12, self.s.parents);
         gpu.bind(0, self.s.qkv);
-        gpu.bind(1, self.s.gates.at(self.stash_row(g, 0, decode) * GATES * 2));
+        let gbuf = self.s.gates[if again { 1 - self.gates_at } else { self.gates_at }];
+        gpu.bind(1, gbuf.at(self.stash_row(g, 0, decode) * GATES * 2));
         gpu.bind(2, w.conv);
         ffi::m4_cmd_set_bytes(gpu.ctx, 3, &self.gdn_lane_table(g, lanes, again));
         gpu.bind(5, w.decay);
@@ -2812,7 +2926,7 @@ impl Engine {
         let s = &self.s;
         let w = &self.gdn[g];
         let y = s.y.at(seg.row * WIDTH * 2);
-        let gates = s.gates.at(self.stash_row(g, seg.row, decode) * GATES * 2);
+        let gates = s.gates[self.gates_at].at(self.stash_row(g, seg.row, decode) * GATES * 2);
         let keys = s.gdn_keys.at(block * 131072);
         let solutions = s.gdn_solutions.at(block * 67584);
         if !scan {
@@ -2861,14 +2975,14 @@ impl Engine {
             let tiles = ceil_div(rows, 16);
             gpu.set(self.pso.hc_down);
             gpu.bind(0, streams);
-            gpu.bind(1, s.branch);
-            gpu.bind(2, s.alpha);
+            gpu.bind(1, s.branch.at(first * HIDDEN * 2));
+            gpu.bind(2, s.alpha.at(first * 16));
             gpu.bind(3, h.norm);
             gpu.bind(4, h.down.buf);
             gpu.bind(5, s.hc_sums);
             gpu.bind(6, streams);
             gpu.bind(7, s.hc_squares);
-            gpu.hc_params(8, rows, has_prev, false);
+            gpu.hc_params(8, rows, has_prev, is_final);
             gpu.groups(HC_SLICES, tiles, 288);
             gpu.barrier();
             gpu.set(self.pso.hc_reduce);
@@ -2876,19 +2990,20 @@ impl Engine {
             gpu.bind(1, s.hc_squares);
             gpu.bind(2, s.low_act);
             gpu.bind(3, s.hc_factors);
-            gpu.bind(4, s.alpha);
-            gpu.hc_params(5, rows, false, false);
+            gpu.bind(4, s.alpha.at(first * 16));
+            gpu.hc_params(5, rows, false, is_final);
             gpu.groups(rows, 1, 288);
             gpu.barrier();
-            gpu.set(self.pso.hc_up);
+            let wide_up = rows > VERIFY_ROWS;
+            gpu.set(if wide_up { self.pso.hc_up_wide } else { self.pso.hc_up });
             gpu.bind(0, streams);
             gpu.bind(1, s.low_act);
             gpu.bind(2, s.hc_factors);
             gpu.bind(3, h.norm);
             gpu.bind(4, h.up.buf);
             gpu.bind(5, s.hidden);
-            gpu.hc_params(6, rows, false, false);
-            gpu.groups(HIDDEN / 32, tiles, 512);
+            gpu.hc_params(6, rows, false, is_final);
+            gpu.groups(HIDDEN / 32, if wide_up { ceil_div(rows, 32) } else { tiles }, if wide_up { 128 } else { 512 });
             gpu.barrier();
             return;
         }
@@ -2961,12 +3076,15 @@ impl Engine {
         gpu.barrier();
     }
 
-    fn encode_gdn(&self, g: usize, segs: &Vec<Segment>, rows: i64, decode: bool) {
+    fn encode_gdn(&self, g: usize, segs: &Vec<Segment>, rows: i64, decode: bool, pending: &Vec<(usize, i64, i64)>) {
         let gpu = &self.gpu;
         let s = &self.s;
         let w = &self.gdn[g];
         let base = self.stash_row(g, 0, decode);
-        gpu.project(&w.gates, s.hidden, s.gates.at(base * GATES * 2), GATES, rows, false);
+        if !pending.is_empty() {
+            self.encode_gdn_lanes(g, pending, true, true, false);
+        }
+        gpu.project(&w.gates, s.hidden, s.gates[self.gates_at].at(base * GATES * 2), GATES, rows, false);
         gpu.project_alone(&w.qkvz, s.hidden, s.qkv, GDN_WIDTH, rows);
         gpu.barrier();
         // Sequences of up to 16 rows share their dispatches.
@@ -3017,25 +3135,30 @@ impl Engine {
     }
 
     fn qsa_params(&self, index: i64, rows: i64, pos: i64, sparse: bool) {
+        self.qsa_params_cap(index, rows, pos, sparse, self.kv_ctx);
+    }
+
+    fn qsa_params_cap(&self, index: i64, rows: i64, pos: i64, sparse: bool, kv_cap: i64) {
         let g = &self.gpu;
         ffi::m4_cmd_set_u32x16(
-            g.ctx, index, rows, pos, pos + rows, 16, 2, 256, 32, 4, 128, TOP_BLOCKS, self.kv_ctx, 0, g.theta, g.eps,
+            g.ctx, index, rows, pos, pos + rows, 16, 2, 256, 32, 4, 128, TOP_BLOCKS, kv_cap, 0, g.theta, g.eps,
             self.kv_format, sparse as i64,
         );
     }
 
     /// A JetQsaLane for each of the segments: its rows and its caches for QSA layer `q`.
     fn qsa_lane_table(&self, q: usize, segs: &Vec<&Segment>) -> Vec<u8> {
-        let half = self.kv_ctx * 2;
-        let layer = q as i64 * half * 2;
         let entry = self.kv_entry_bytes();
         let mut table: Vec<u64> = Vec::new();
         for seg in segs.iter() {
             let b = self.bufs(seg.slot);
+            let half = b.kv_cap * 2;
+            let layer = q as i64 * half * 2;
             let end = seg.pos + seg.rows();
             table.push((seg.row | seg.rows() << 32) as u64);
             table.push((seg.pos | end << 32) as u64);
             table.push((self.sparse(seg) as i64 | seg.block << 32) as u64);
+            table.push(b.kv_cap as u64);
             for (buf, bytes, used) in [
                 (b.kv, entry, true), (b.kv_scale, 4, self.kv_format != 0), (b.kv_block_scale, 16, self.kv_format == 2),
             ] {
@@ -3047,7 +3170,7 @@ impl Engine {
             let tail_layer = q as i64 * (3 + VERIFY_ROWS) * 256;
             table.push(ffi::m4_gpu_address(self.gpu.ctx, b.index_tail[slot.conv_at].id, tail_layer + slot.index_row * 256));
             table.push(ffi::m4_gpu_address(self.gpu.ctx, b.index_tail[1 - slot.conv_at].id, tail_layer));
-            table.push(ffi::m4_gpu_address(self.gpu.ctx, b.index_blocks.id, q as i64 * (self.kv_ctx / 4) * 256));
+            table.push(ffi::m4_gpu_address(self.gpu.ctx, b.index_blocks.id, q as i64 * (b.kv_cap / 4) * 256));
         }
         ffi::pack_u64_slice(&table)
     }
@@ -3063,7 +3186,7 @@ impl Engine {
         let w = &self.qsa[q];
         let any_sparse = segs.iter().any(|x| self.sparse(x));
         let tree = segs.iter().any(|x| x.branches());
-        let indexed = self.max_ctx / 4 > TOP_BLOCKS;
+        let indexed = self.max_ctx / 4 > TOP_BLOCKS && (any_sparse || segs.iter().any(|x| self.slots[x.slot].indexed));
         // Matrices that take the inputs as they are run beside the rounding for the others.
         let mut wanted: Vec<(Weight, Buf, i64)> = Vec::new();
         for (first, m) in w.kv.parts.iter() {
@@ -3176,8 +3299,6 @@ impl Engine {
                 gpu.groups(2, count, 256);
             }
         }
-        let half = self.kv_ctx * 2;
-        let layer = q as i64 * half * 2;
         let entry = self.kv_entry_bytes();
         let scale = |b: Buf, bytes: i64, on: bool| if on { b.at(bytes) } else { b };
         for seg in segs.iter() {
@@ -3185,6 +3306,8 @@ impl Engine {
                 continue;
             }
             let b = self.bufs(seg.slot);
+            let half = b.kv_cap * 2;
+            let layer = q as i64 * half * 2;
             gpu.set(self.pso.attn_prefill);
             gpu.bind(0, s.queries.at(seg.row * 8192));
             gpu.bind(1, s.qkv.at(seg.row * WIDTH * 2));
@@ -3196,7 +3319,7 @@ impl Engine {
             gpu.bind(7, scale(b.kv_block_scale, (layer + half) * 16, self.kv_format == 2));
             gpu.bind(8, s.lists.at(seg.row * (TOP_BLOCKS + 2) * 4));
             gpu.bind(9, s.mixed.at(seg.row * 8192));
-            self.qsa_params(10, seg.rows(), seg.pos, self.sparse(seg));
+            self.qsa_params_cap(10, seg.rows(), seg.pos, self.sparse(seg), b.kv_cap);
             gpu.groups(4, ceil_div(seg.rows(), 8), 256);
         }
         gpu.barrier();
@@ -3217,8 +3340,9 @@ impl Engine {
         let params = |index: i64| self.moe_params(w, index, rows, flags);
         let shared = w.shared_gate.kind();
         let dots = short && !w.shared_gate.packed;
+        let shared_batch = !int8 && !dots && rows > VERIFY_ROWS && rows <= BATCH_ROWS && gpu.shared_gate_up_batch[shared] != 0;
         let shared_gate_up = || {
-            gpu.set(if int8 { gpu.int8_shared_gate_up } else { gpu.shared_gate_up[shared] });
+            gpu.set(if int8 { gpu.int8_shared_gate_up } else if shared_batch { gpu.shared_gate_up_batch[shared] } else { gpu.shared_gate_up[shared] });
             gpu.bind(1, if int8 { gpu.codes } else { s.hidden });
             gpu.bind(2, w.shared_gate.buf);
             gpu.bind(3, w.shared_up.buf);
@@ -3229,12 +3353,14 @@ impl Engine {
                 gpu.groups(INTER / 32, ceil_div(rows, 32), 128);
             } else if dots {
                 gpu.groups(INTER / 16, ceil_div(rows, 4), 128);
+            } else if shared_batch {
+                gpu.groups(INTER / 32, ceil_div(rows, 32), 128);
             } else {
                 gpu.groups(INTER / 32, ceil_div(rows, 16), 128);
             }
         };
         let shared_down = || {
-            gpu.set(if int8 { gpu.int8_shared_down } else { gpu.shared_down[shared] });
+            gpu.set(if int8 { gpu.int8_shared_down } else if shared_batch { gpu.shared_down_batch[shared] } else { gpu.shared_down[shared] });
             gpu.bind(1, s.shared_mid);
             gpu.bind(2, w.shared_down.buf);
             gpu.bind(3, s.shared);
@@ -3243,6 +3369,8 @@ impl Engine {
                 gpu.groups(HIDDEN / 128, ceil_div(rows, 32), 128);
             } else if dots {
                 gpu.groups(HIDDEN / 32, ceil_div(rows, 4), 128);
+            } else if shared_batch {
+                gpu.groups(HIDDEN / 128, ceil_div(rows, 32), 128);
             } else {
                 gpu.groups(HIDDEN / 128, ceil_div(rows, 16), 128);
             }
@@ -3274,9 +3402,15 @@ impl Engine {
         }
         let routed = w.gate.packed && rows <= ROUTE_ROWS;
         if routed && w.router.ty == BF16 && w.shared_scalar.ty == BF16 && rows <= ROUTER_ROWS {
+            let fused_pso = if !int8 && rows <= FUSED_MOE_ROWS && w.shared_down.packed && w.shared_down.ty == Q8_0 {
+                *gpu.fused_moe.get(&(w.gate.ty, w.down.ty)).unwrap_or(&0)
+            } else {
+                0
+            };
+            let rflags = flags + (if fused_pso != 0 { MOE_FUSED } else { 0 });
             // Routes, and beside them the shared expert: its second half beside the first of the others.
             gpu.set(self.pso.router);
-            params(0);
+            self.moe_params(w, 0, rows, rflags);
             gpu.bind(1, s.hidden);
             gpu.bind(2, w.router.buf);
             gpu.bind(3, w.shared_scalar.buf);
@@ -3292,6 +3426,28 @@ impl Engine {
             gpu.groups(EXPERTS / 32, ceil_div(rows, 16), 256);
             shared_gate_up();
             gpu.barrier();
+            if fused_pso != 0 {
+                gpu.set(fused_pso);
+                self.moe_params(w, 0, rows, rflags);
+                gpu.bind(1, s.hidden);
+                gpu.bind(2, s.tiles);
+                gpu.bind(3, w.gate.buf);
+                gpu.bind(4, w.up.buf);
+                gpu.bind(5, s.mid);
+                gpu.bind(6, s.grouped);
+                gpu.bind(7, w.down.buf);
+                gpu.bind(8, s.expert_out);
+                gpu.bind(9, s.shared_mid);
+                gpu.bind(10, w.shared_down.buf);
+                gpu.bind(11, s.shared);
+                gpu.bind(12, s.route_pos);
+                gpu.bind(13, s.weights);
+                gpu.bind(14, s.branch);
+                gpu.bind(15, s.shared_weight);
+                gpu.bind(16, s.arrived.at(64));
+                ffi::m4_cmd_dispatch_indirect(gpu.ctx, s.args.id, 0, 256, 1, 1);
+                return;
+            }
             gate_up();
             shared_down();
             gpu.barrier();
@@ -3492,7 +3648,7 @@ impl Engine {
         // The disk reads run while the pass is recorded.
         let mut sources: Vec<Buf> = Vec::new();
         for seg in segs.iter() {
-            if seg.output == Output::All && self.slots[seg.slot].fetched == seg.tokens {
+            if seg.output == Output::All && self.slots[seg.slot].fetched.starts_with(&seg.tokens) {
                 sources.push(self.bufs(seg.slot).ple_next);
                 continue;
             }
@@ -3539,9 +3695,14 @@ impl Engine {
         }
         let has_gpu_penalties = self.prepare_penalties(segs);
 
+        let mut pending_lanes: Vec<(usize, i64, i64)> = Vec::new();
+        for p in self.pending.drain(..) {
+            self.slots[p.slot].state_at = 1 - self.slots[p.slot].state_at;
+            pending_lanes.push((p.slot, p.row, p.kept));
+        }
+        self.gates_at = 1 - self.gates_at;
         self.gpu.begin()?;
         self.encode_blits()?;
-        let replay_pending = self.encode_pending();
         let gpu = &self.gpu;
         let s = &self.s;
         gpu.set(self.pso.embed);
@@ -3551,9 +3712,6 @@ impl Engine {
         gpu.hc_params(3, rows, false, false);
         gpu.threads(HIDDEN / 4, rows);
         gpu.barrier();
-        if replay_pending {
-            gpu.mark(REPLAY);
-        }
         if self.vision.is_some() {
             self.encode_embeddings(segs);
         }
@@ -3592,7 +3750,7 @@ impl Engine {
                 self.encode_qsa(l / 4, segs, rows, last_cache);
                 if last_cache { break; }
             } else {
-                self.encode_gdn(l - l / 4, segs, rows, decode);
+                self.encode_gdn(l - l / 4, segs, rows, decode, &pending_lanes);
             }
             gpu.barrier();
             gpu.mark(if is_qsa(l) { QSA } else { GDN });
@@ -3639,24 +3797,49 @@ impl Engine {
                 && outputs <= self.batch
                 && ceil_div(self.vocab, 32) * 8 <= SHARDS * CANDIDATE_BYTES
                 && segs.iter().all(|seg| seg.outputs() == 0 || self.slot_choice(seg.slot) == Choice::Greedy);
+            let pre_ctx = match &self.draft {
+                Some(d) => !gpu.rounds(&d.context, rows),
+                None => false,
+            };
             if fused_greedy {
                 let groups = ceil_div(self.vocab, 32);
-                gpu.set(self.pso.head_argmax_partial);
+                let use_batch = outputs > VERIFY_ROWS;
+                gpu.set(if use_batch { self.pso.head_argmax_partial_batch } else { self.pso.head_argmax_partial });
                 ffi::m4_cmd_set_u32x8(gpu.ctx, 0, outputs, self.vocab, HIDDEN, 0, HIDDEN, Q6_K, 0, 0);
                 gpu.bind(1, s.hidden);
                 gpu.bind(2, self.head.buf);
                 gpu.bind(3, s.candidates);
-                gpu.groups(groups, ceil_div(outputs, 16), 128);
+                gpu.groups(groups, ceil_div(outputs, if use_batch { 32 } else { 16 }), 64);
+                if pre_ctx {
+                    if let Some(d) = &self.draft {
+                        gpu.linear(&d.context, d.taps, TAP_WIDTH, d.ctx, HIDDEN, rows, OUT_BF16);
+                    }
+                }
                 gpu.barrier();
                 gpu.set(self.pso.argmax_partials);
                 gpu.bind(0, s.candidates);
                 gpu.bind(1, s.selected);
                 ffi::m4_cmd_set_u32x8(gpu.ctx, 2, outputs, groups, 0, 0, 1, 0, 0, 0);
                 gpu.groups(outputs, 1, 512);
+                if pre_ctx {
+                    if let Some(d) = &self.draft {
+                        gpu.rmsnorm(self.pso.rmsnorm, d.ctx, d.context_norm, d.ctx_normed, rows);
+                    }
+                }
             } else {
                 gpu.linear_exact(&self.head, s.hidden, HIDDEN, s.logits, self.vocab, outputs, 0);
+                if pre_ctx {
+                    if let Some(d) = &self.draft {
+                        gpu.linear(&d.context, d.taps, TAP_WIDTH, d.ctx, HIDDEN, rows, OUT_BF16);
+                    }
+                }
                 gpu.barrier();
                 self.encode_selection(segs, has_gpu_penalties);
+                if pre_ctx {
+                    if let Some(d) = &self.draft {
+                        gpu.rmsnorm(self.pso.rmsnorm, d.ctx, d.context_norm, d.ctx_normed, rows);
+                    }
+                }
             }
             gpu.mark(HEAD);
         }
@@ -3664,11 +3847,20 @@ impl Engine {
         // the weights, and the next pass then waits hundreds of milliseconds for them.
         let lanes = self.draft_lanes(segs);
         if let Some(d) = &self.draft {
+            let pre_ctx = outputs > 0 && !gpu.rounds(&d.context, rows);
             gpu.barrier();
-            self.encode_context(d, segs, &lanes, rows);
+            self.encode_context(d, segs, &lanes, rows, pre_ctx);
             gpu.mark(CONTEXT);
             if !lanes.is_empty() {
                 gpu.barrier();
+                if segs.iter().any(|x| x.branches()) {
+                    let mut order = lanes.clone();
+                    for i in 0..segs.len() {
+                        if !order.contains(&i) { order.push(i); }
+                    }
+                    let kept: Vec<&Segment> = order[0..lanes.len()].iter().map(|i| &segs[*i]).collect();
+                    self.encode_compaction(d, &kept);
+                }
                 self.encode_draft(d, segs, &lanes);
                 gpu.mark(DRAFT);
             }
@@ -3776,6 +3968,7 @@ impl Engine {
             return;
         }
         let mut row: i64 = 0;
+        let mut gpu_picks: Vec<(i64, i64, i64, i64, i64, i64, i64)> = Vec::new();
         for seg in segs.iter() {
             let n = seg.outputs();
             let p = &self.slots[seg.slot].sampler.params;
@@ -3802,17 +3995,25 @@ impl Engine {
                     ffi::m4_cmd_set_u32x8(gpu.ctx, 2, n, self.vocab, temperature, top_p, p.top_k, seed, min_p, SHARDS);
                     gpu.bind(3, shard_z);
                     gpu.threads(SHARDS, n);
-                    gpu.barrier();
-                    gpu.set(self.pso.topkp_full);
-                    gpu.bind(0, candidates);
-                    gpu.bind(1, selected);
-                    ffi::m4_cmd_set_u32x8(gpu.ctx, 2, n, self.vocab, temperature, top_p, p.top_k, seed, min_p, SHARDS);
-                    gpu.bind(3, shard_z);
-                    gpu.threads(n, 1);
+                    gpu_picks.push((row, n, temperature, top_p, p.top_k, seed, min_p));
                 }
                 Choice::Cpu => {}
             }
             row += n;
+        }
+        if !gpu_picks.is_empty() {
+            gpu.barrier();
+            gpu.set(self.pso.topkp_full);
+            for (r, n, temperature, top_p, top_k, seed, min_p) in gpu_picks.iter() {
+                let candidates = s.candidates.at(*r * SHARDS * CANDIDATE_BYTES);
+                let selected = s.selected.at(*r * 4);
+                let shard_z = s.shard_z.at(*r * SHARDS * 4);
+                gpu.bind(0, candidates);
+                gpu.bind(1, selected);
+                ffi::m4_cmd_set_u32x8(gpu.ctx, 2, *n, self.vocab, *temperature, *top_p, *top_k, *seed, *min_p, SHARDS);
+                gpu.bind(3, shard_z);
+                gpu.threads(*n, 1);
+            }
         }
     }
 
@@ -3826,9 +4027,19 @@ impl Engine {
         );
     }
 
-    /// Rows per block for so many sequences.
-    fn draft_block(&self, d: &Draft, lanes: usize) -> i64 {
-        let max_b = if lanes >= 6 { 6 } else if lanes >= 3 { 8 } else { d.block };
+    /// Rows per block for the active drafting lanes.
+    fn draft_block(&self, d: &Draft, segs: &Vec<Segment>, slots: &Vec<usize>) -> i64 {
+        let lanes = slots.len();
+        let max_b = if lanes >= 6 {
+            3
+        } else if lanes >= 3 {
+            4
+        } else if lanes == 1 {
+            let ema = self.slots[segs[slots[0]].slot].ema_kept;
+            if ema < 4.0 { 8 } else if ema < 6.0 { 12 } else { d.block }
+        } else {
+            d.block
+        };
         std::cmp::min(std::cmp::min(d.block, max_b), self.batch / std::cmp::max(lanes, 1) as i64)
     }
 
@@ -3846,7 +4057,7 @@ impl Engine {
     }
 
     /// Finds the rows each sequence keeps, and turns their tapped hidden states into the draft's context.
-    fn encode_context(&self, d: &Draft, segs: &Vec<Segment>, lanes: &Vec<usize>, rows: i64) {
+    fn encode_context(&self, d: &Draft, segs: &Vec<Segment>, lanes: &Vec<usize>, rows: i64, pre_normed: bool) {
         let gpu = &self.gpu;
         let mut order = lanes.clone();
         for i in 0..segs.len() {
@@ -3877,20 +4088,19 @@ impl Engine {
             ffi::m4_cmd_set_u32x8(gpu.ctx, 5, lane as i64, p.row, p.rows(), p.pos, verify, 0, 0, 0);
             gpu.threads(1, 1);
         }
-        let rounded = gpu.rounds(&d.context, rows);
-        if rounded {
-            gpu.round_inputs(d.taps, TAP_WIDTH, rows, 0);
+        if !pre_normed {
+            let rounded = gpu.rounds(&d.context, rows);
+            if rounded {
+                gpu.round_inputs(d.taps, TAP_WIDTH, rows, 0);
+                gpu.barrier();
+                gpu.project(&d.context, d.taps, d.ctx, HIDDEN, rows, true);
+            } else {
+                gpu.linear(&d.context, d.taps, TAP_WIDTH, d.ctx, HIDDEN, rows, OUT_BF16);
+            }
             gpu.barrier();
-            gpu.project(&d.context, d.taps, d.ctx, HIDDEN, rows, true);
-        } else {
-            gpu.linear(&d.context, d.taps, TAP_WIDTH, d.ctx, HIDDEN, rows, OUT_BF16);
+            gpu.rmsnorm(self.pso.rmsnorm, d.ctx, d.context_norm, d.ctx_normed, rows);
+            gpu.barrier();
         }
-        gpu.barrier();
-        if segs.iter().any(|x| x.branches()) {
-            self.encode_compaction(d, &kept[0..lanes.len()].to_vec());
-        }
-        gpu.rmsnorm(self.pso.rmsnorm, d.ctx, d.context_norm, d.ctx_normed, rows);
-        gpu.barrier();
         for (l, w) in d.layers.iter().enumerate() {
             let kv = d.ctx_kv.at(l as i64 * self.chunk * 1024);
             for (first, m) in w.kv.parts.iter() {
@@ -3930,7 +4140,7 @@ impl Engine {
                 rows.push(row as u64);
             }
             for seg in segs.iter() {
-                let gates = self.s.gates.at(self.stash_row(g, seg.row, true) * GATES * 2);
+                let gates = self.s.gates[self.gates_at].at(self.stash_row(g, seg.row, true) * GATES * 2);
                 rows.push(ffi::m4_gpu_address(ctx, gates.id, gates.off));
                 rows.push((GATES * 2) as u64);
             }
@@ -4044,7 +4254,7 @@ impl Engine {
     fn encode_draft(&self, d: &Draft, segs: &Vec<Segment>, slots: &Vec<usize>) {
         let gpu = &self.gpu;
         let lanes = slots.len() as i64;
-        let block = self.draft_block(d, slots.len());
+        let block = self.draft_block(d, segs, slots);
         let rows = lanes * block;
         let count = block - 1;
         let row_size = HIDDEN * 2;
@@ -4124,18 +4334,8 @@ impl Engine {
         gpu.barrier();
         let narrow = self.vocab == VOCAB && slots.iter().all(|i| self.stays_narrow(&segs[*i]));
         let vocab = if narrow { NARROW_VOCAB } else { self.vocab };
-        let fused = narrow && proposed <= NARROW_TOPK_ROWS && self.head.packed && self.head.ty == Q6_K;
-        let tail = self.head.slice(NARROW_TAIL, VOCAB - NARROW_TAIL);
-        if fused {
-            gpu.set(self.pso.head_topk_narrow);
-            ffi::m4_cmd_set_u32x8(gpu.ctx, 0, proposed, NARROW_VOCAB, HIDDEN, 0, HIDDEN, Q6_K, 0, 0);
-            gpu.bind(1, d.hidden);
-            gpu.bind(2, self.head.buf);
-            gpu.bind(3, tail.buf);
-            gpu.bind(4, self.s.candidates);
-            ffi::m4_cmd_set_u32x8(gpu.ctx, 5, SHARDS, DRAFT_TOP_K, 0, 0, 0, 0, 0, 0);
-            gpu.groups(SHARDS, ceil_div(proposed, 16), 384);
-        } else if narrow {
+        if narrow {
+            let tail = self.head.slice(NARROW_TAIL, VOCAB - NARROW_TAIL);
             gpu.linear(&self.head.slice(0, NARROW_HEAD), d.hidden, HIDDEN, d.logits, vocab, proposed, 0);
             gpu.linear(&tail, d.hidden, HIDDEN, d.logits.at(NARROW_HEAD * 4), vocab, proposed, 0);
         } else {
@@ -4143,14 +4343,12 @@ impl Engine {
         }
         gpu.linear(&d.selector, d.hidden, HIDDEN, d.selected, 256, proposed, 0);
         gpu.barrier();
-        if !fused {
-            gpu.set(if narrow { self.pso.shard_topk_narrow } else { self.pso.shard_topk });
-            gpu.bind(0, d.logits);
-            gpu.bind(1, self.s.candidates);
-            ffi::m4_cmd_set_u32x8(gpu.ctx, 2, proposed, vocab, 0, 0, DRAFT_TOP_K, 0, 0, SHARDS);
-            gpu.threads(SHARDS, proposed);
-            gpu.barrier();
-        }
+        gpu.set(if narrow { self.pso.shard_topk_narrow } else { self.pso.shard_topk });
+        gpu.bind(0, d.logits);
+        gpu.bind(1, self.s.candidates);
+        ffi::m4_cmd_set_u32x8(gpu.ctx, 2, proposed, vocab, 0, 0, DRAFT_TOP_K, 0, 0, SHARDS);
+        gpu.threads(SHARDS, proposed);
+        gpu.barrier();
         let field = |i: i64| d.trees.at(i * lanes * VERIFY_ROWS * 4);
         gpu.set(d.pso.select);
         gpu.bind(0, self.s.candidates);
@@ -4194,7 +4392,9 @@ impl Engine {
             let count = word(TREE_FIELDS as usize * field + lane) as usize;
             odds.push((first + 1..first + count).map(|i| f32::from_bits(word(i)) as f64).collect::<Vec<f64>>());
         }
-        let worth = worth_verifying(&odds, self.batch as usize);
+        let cap_rows = if lanes.len() >= 3 { std::cmp::max(lanes.len(), std::cmp::min(self.batch as usize, VERIFY_ROWS as usize)) } else { self.batch as usize };
+        let progress: Vec<usize> = lanes.iter().map(|i| self.slots[segs[*i].slot].generated.len()).collect();
+        let worth = worth_verifying(&odds, &progress, cap_rows);
         for (lane, i) in lanes.iter().enumerate() {
             let s = &mut self.slots[segs[*i].slot];
             s.proposal_odds.clear();
@@ -4215,24 +4415,31 @@ impl Engine {
 
 /// Which of each lane's proposals the next pass should verify, given the probability that it gets to each of them:
 /// another row must add tokens at a better rate than the whole pass gives them. `most` rows at most.
-fn worth_verifying(odds: &Vec<Vec<f64>>, most: usize) -> Vec<Vec<bool>> {
+fn worth_verifying(odds: &Vec<Vec<f64>>, progress: &Vec<usize>, most: usize) -> Vec<Vec<bool>> {
     let mut worth: Vec<Vec<bool>> = Vec::new();
-    let mut order: Vec<(f64, usize, usize)> = Vec::new();
+    let mut order: Vec<(f64, f64, usize, usize)> = Vec::new();
+    let max_prog = progress.iter().copied().max().unwrap_or(0);
+    let min_prog = progress.iter().copied().min().unwrap_or(0);
+    let spread = max_prog.saturating_sub(min_prog);
+    let balance = odds.len() >= 3 && spread > 0 && spread <= 64;
     for (lane, p) in odds.iter().enumerate() {
         worth.push(vec![false; p.len()]);
+        let lag = if balance { max_prog.saturating_sub(progress[lane]) as f64 } else { 0.0 };
+        let boost = if balance { 1.0 + 0.16 * lag.min(16.0) } else { 1.0 };
         for (r, chance) in p.iter().enumerate() {
-            order.push((*chance, r, lane));
+            order.push((*chance * boost, *chance, r, lane));
         }
     }
     // Of equal ones, the earlier rows of a tree go first.
-    order.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.1.cmp(&b.1)));
+    order.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then(a.2.cmp(&b.2)));
     let mut tokens = odds.len() as f64;
     let single = odds.len() == 1;
     let mut rows = odds.len() as i32;
     let mut cost = if single { 11.5 } else { PASS_ROWS + LANE_ROWS * tokens };
-    for (chance, r, lane) in order.iter().take(most - odds.len()) {
+    for (prio, chance, r, lane) in order.iter().take(most.saturating_sub(odds.len())) {
         let marginal = if single { 0.25 + 0.75 * (31.0_f64 / 32.0_f64).powi(rows) } else { 1.0 };
-        if *chance * cost <= tokens * marginal {
+        let eff = if balance { *prio } else { *chance };
+        if eff * cost <= tokens * marginal {
             break;
         }
         worth[*lane][*r] = true;

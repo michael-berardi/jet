@@ -95,7 +95,9 @@ typedef struct {
     uint64_t                     cmd_start_ns;
     int                          recording;
     int64_t                      bound_pso;       // of the encoder, 0 if none
-    int                          unordered;       // dispatches since the last barrier
+    int                          unordered;       // compute dispatches since the last barrier
+    int                          unordered_blit;  // blits since the last barrier
+    MTLStages                    needs_blit_barrier; // compute barrier deferred for a following blit
     int                          dispatched;      // dispatches in this command buffer
     int                          residency_dirty;
     int                          gpu_failed;
@@ -617,6 +619,8 @@ static int open_slot(JetM4Context *c) {
     c->uniform_offset = 0;
     c->bound_pso = 0;
     c->unordered = 0;
+    c->unordered_blit = 0;
+    c->needs_blit_barrier = 0;
     c->dispatched = 0;
     return 0;
 }
@@ -766,11 +770,14 @@ int64_t jet_m4_profile_wait_ns(int64_t ctx) {
 void jet_m4_cmd_barrier(int64_t ctx) {
     JetM4Context *c = get_ctx(ctx);
     if (!c || !c->recording || !c->encoder) return;
-    if (!c->unordered) return;
+    if (!c->unordered && !c->unordered_blit) return;
+    MTLStages after = (c->unordered ? MTLStageDispatch : 0) | (c->unordered_blit ? MTLStageBlit : 0);
+    c->needs_blit_barrier |= after;
     c->unordered = 0;
+    c->unordered_blit = 0;
     __unsafe_unretained id encoder = c->encoder;
     c->call.barrier(encoder, @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
-                    MTLStageDispatch | MTLStageBlit, MTLStageDispatch | MTLStageBlit, MTL4VisibilityOptionDevice);
+                    after, MTLStageDispatch, MTL4VisibilityOptionDevice);
 }
 
 void jet_m4_cmd_set_pipeline(int64_t ctx, int64_t pso_id) {
@@ -893,7 +900,7 @@ int64_t jet_m4_cmd_commit_and_wait(int64_t ctx) {
 #define JET_PLE_MAX_SLOTS (1U << 30)
 #define JET_PLE_SHARDS    64U  // slot & 63 picks the lock
 #define JET_PLE_IO_DEPTH  32U  // readers for a small batch (GCD runs at most one per CPU)
-#define JET_PLE_ADVISE    256U // above this many misses, queue them with F_RDADVISE and use 8 readers
+#define JET_PLE_ADVISE    32U  // above this many misses, queue them with F_RDADVISE and use 8 readers
 
 typedef struct {
     os_unfair_lock lock;
@@ -985,26 +992,32 @@ static uint32_t ple_row_bytes(int64_t ple_id) {
     return ple_id > 0 && ple_id < 8 && g_ple_stores[ple_id] ? g_ple_stores[ple_id]->row_bytes : 0;
 }
 
-static inline uint32_t ple_hash_slot(const JetPleStore *s, uint64_t key) {
+static inline uint32_t ple_hash_set(const JetPleStore *s, uint64_t key) {
     key ^= key >> 33;
     key *= 0xff51afd7ed558ccdULL;
     key ^= key >> 33;
-    return (uint32_t)(key & (s->slots - 1U));
+    return (uint32_t)(key & (s->slots - 4U));
 }
 
-// 1 and the row copied to dst on a hit.
+// 1 and the row copied to dst on a hit (4-way set-associative).
 static inline int ple_lookup(JetPleStore *s, uint64_t idx, uint8_t *dst) {
     if (idx >= s->total_rows) return 0;
-    uint32_t slot = ple_hash_slot(s, idx);
-    os_unfair_lock *l = &s->shards[slot & (JET_PLE_SHARDS - 1U)].lock;
+    uint32_t base = ple_hash_set(s, idx);
+    os_unfair_lock *l = &s->shards[(base >> 2) & (JET_PLE_SHARDS - 1U)].lock;
     os_unfair_lock_lock(l);
-    int hit = s->keys[slot] == idx;
-    if (hit) memcpy(dst, s->values + (size_t)slot * s->row_bytes, s->row_bytes);
+    int hit = 0;
+    for (uint32_t w = 0; w < 4; w++) {
+        if (s->keys[base + w] == idx) {
+            memcpy(dst, s->values + (size_t)(base + w) * s->row_bytes, s->row_bytes);
+            hit = 1;
+            break;
+        }
+    }
     os_unfair_lock_unlock(l);
     return hit;
 }
 
-// Reads one row from disk into dst and caches it.
+// Reads one row from disk into dst and caches it (4-way set-associative).
 static int ple_fetch(JetPleStore *s, uint64_t idx, uint8_t *dst) {
     uint32_t rb = s->row_bytes;
     if (idx >= s->total_rows) {
@@ -1018,11 +1031,16 @@ static int ple_fetch(JetPleStore *s, uint64_t idx, uint8_t *dst) {
                 (unsigned long long)idx, n < 0 ? strerror(errno) : "short read");
         return -1;
     }
-    uint32_t slot = ple_hash_slot(s, idx);
-    os_unfair_lock *l = &s->shards[slot & (JET_PLE_SHARDS - 1U)].lock;
+    uint32_t base = ple_hash_set(s, idx);
+    os_unfair_lock *l = &s->shards[(base >> 2) & (JET_PLE_SHARDS - 1U)].lock;
     os_unfair_lock_lock(l);
-    memcpy(s->values + (size_t)slot * rb, dst, rb);
-    s->keys[slot] = idx;
+    uint32_t victim = (uint32_t)(idx & 3U);
+    for (uint32_t w = 0; w < 4; w++) {
+        uint64_t k = s->keys[base + w];
+        if (k == idx || k == UINT64_MAX) { victim = w; break; }
+    }
+    memcpy(s->values + (size_t)(base + victim) * rb, dst, rb);
+    s->keys[base + victim] = idx;
     os_unfair_lock_unlock(l);
     return 0;
 }
@@ -1042,9 +1060,9 @@ static int64_t ple_gather(JetPleStore *s, const uint64_t *row_indices, uint32_t 
 
     for (uint32_t m = 0; misses > JET_PLE_ADVISE && m < misses; m++) {
         uint64_t idx = row_indices[miss[m]];
-        if (idx >= s->total_rows) continue; // ple_fetch reports it
+        if (idx >= s->total_rows) continue;
         struct radvisory ra = { (off_t)(s->data_offset + idx * (uint64_t)rb), (int)rb };
-        (void)fcntl(s->fd, F_RDADVISE, &ra); // a hint only: the pread reports real errors
+        (void)fcntl(s->fd, F_RDADVISE, &ra);
     }
 
     __block int32_t failed = 0;
@@ -1563,12 +1581,19 @@ int64_t jet_m4_cmd_copy(int64_t ctx, int64_t src_id, int64_t src_off,
     if (dst_id <= 0 || dst_id >= JET_MAX_BUFFERS || !c->buffers[dst_id].in_use || !c->buffers[dst_id].buf) return -1;
     if (!in_range((uint64_t)src_off, (uint64_t)len, c->buffers[src_id].length)) return -1;
     if (!in_range((uint64_t)dst_off, (uint64_t)len, c->buffers[dst_id].length)) return -1;
+    if (c->needs_blit_barrier) {
+        MTLStages after = c->needs_blit_barrier;
+        c->needs_blit_barrier = 0;
+        __unsafe_unretained id encoder = c->encoder;
+        c->call.barrier(encoder, @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
+                        after, MTLStageBlit, MTL4VisibilityOptionDevice);
+    }
     [c->encoder copyFromBuffer:c->buffers[src_id].buf
                   sourceOffset:(NSUInteger)src_off
                       toBuffer:c->buffers[dst_id].buf
              destinationOffset:(NSUInteger)dst_off
                           size:(NSUInteger)len];
-    c->unordered = c->dispatched = 1;
+    c->unordered_blit = c->dispatched = 1;
     return 0;
 }
 
@@ -1577,10 +1602,17 @@ int64_t jet_m4_cmd_fill(int64_t ctx, int64_t dst_id, int64_t dst_off, int64_t le
     if (!c || !c->recording || !c->encoder || len <= 0 || dst_off < 0) return -1;
     if (dst_id <= 0 || dst_id >= JET_MAX_BUFFERS || !c->buffers[dst_id].in_use || !c->buffers[dst_id].buf) return -1;
     if (!in_range((uint64_t)dst_off, (uint64_t)len, c->buffers[dst_id].length)) return -1;
+    if (c->needs_blit_barrier) {
+        MTLStages after = c->needs_blit_barrier;
+        c->needs_blit_barrier = 0;
+        __unsafe_unretained id encoder = c->encoder;
+        c->call.barrier(encoder, @selector(barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:),
+                        after, MTLStageBlit, MTL4VisibilityOptionDevice);
+    }
     [c->encoder fillBuffer:c->buffers[dst_id].buf
                      range:NSMakeRange((NSUInteger)dst_off, (NSUInteger)len)
                      value:(uint8_t)val];
-    c->unordered = c->dispatched = 1;
+    c->unordered_blit = c->dispatched = 1;
     return 0;
 }
 

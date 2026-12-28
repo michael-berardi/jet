@@ -499,8 +499,7 @@ template <class P>
   const uint n0 = group.x * JET_TILE_N;
   device const uchar *w = wd + ulong(tile.x) * p.down_exp_bytes;
   device const bfloat *first = mid + ulong(tile.y) * JET_MOE_I;
-  if (tile.z <= 16) jet_packed_down_halves<P, 16>(first, tile.z, w, n0, out, tile.y, part, sg, lane);
-  else jet_packed_down_halves<P, 32>(first, tile.z, w, n0, out, tile.y, part, sg, lane);
+  jet_packed_down_halves<P, 16>(first, tile.z, w, n0, out, tile.y, part, sg, lane);
 }
 template <class P>
 [[kernel, max_total_threads_per_threadgroup(JET_TILE_THREADS)]] void jet_tmoe_down_batched(
@@ -866,11 +865,38 @@ template <class P>
   if (m0 >= p.rows || n0 >= JET_MOE_D) return;
   jet_packed_down_tile<P, 16>(mid + ulong(m0) * JET_MOE_I, min(16u, p.rows - m0), wd, n0, out, m0, lane);
 }
+template <class P>
+[[kernel, max_total_threads_per_threadgroup(JET_TILE_THREADS)]] void jet_tmoe_shared_gate_up_batch(
+    constant JetMoeParams &p [[buffer(0)]], device const bfloat *x [[buffer(1)]], device const uchar *wg [[buffer(2)]],
+    device const uchar *wu [[buffer(3)]], device bfloat *mid [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  threadgroup float4 part[3 * 32 * 8];
+  const uint m0 = group.y * 32, n0 = group.x * JET_TILE_N;
+  if (m0 >= p.rows || n0 >= JET_MOE_I) return;
+  device const bfloat *first = x + ulong(m0) * JET_MOE_D;
+  jet_packed_gate_up_tile<P, 32>([=](uint m) { return first + m * JET_MOE_D; }, min(32u, p.rows - m0), wg, wu, n0,
+                                 mid + ulong(m0) * JET_MOE_I, part, sg, lane);
+}
+template <class P>
+[[kernel, max_total_threads_per_threadgroup(JET_TILE_THREADS)]] void jet_tmoe_shared_down_batch(
+    constant JetMoeParams &p [[buffer(0)]], device const bfloat *mid [[buffer(1)]],
+    device const uchar *wd [[buffer(2)]], device float *out [[buffer(3)]],
+    uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  const uint m0 = group.y * 32, n0 = (group.x * 4 + sg) * JET_TILE_N;
+  if (m0 >= p.rows || n0 >= JET_MOE_D) return;
+  jet_packed_down_tile<P, 32>(mid + ulong(m0) * JET_MOE_I, min(32u, p.rows - m0), wd, n0, out, m0, lane);
+}
 #define JET_INSTANTIATE_SHARED_PACKED(P, f)                                                                      \
   template [[host_name("jet_tmoe_shared_gate_up_" #f)]] [[kernel]] decltype(jet_tmoe_shared_gate_up<P>)          \
       jet_tmoe_shared_gate_up<P>;                                                                                \
   template [[host_name("jet_tmoe_shared_down_" #f)]] [[kernel]] decltype(jet_tmoe_shared_down<P>)                \
-      jet_tmoe_shared_down<P>;
+      jet_tmoe_shared_down<P>;                                                                                   \
+  template [[host_name("jet_tmoe_shared_gate_up_batch_" #f)]] [[kernel]]                                         \
+      decltype(jet_tmoe_shared_gate_up_batch<P>) jet_tmoe_shared_gate_up_batch<P>;                               \
+  template [[host_name("jet_tmoe_shared_down_batch_" #f)]] [[kernel]]                                            \
+      decltype(jet_tmoe_shared_down_batch<P>) jet_tmoe_shared_down_batch<P>;
 JET_INSTANTIATE_SHARED_PACKED(JetPQ8_0, q8_0) JET_INSTANTIATE_SHARED_PACKED(JetPQ4_K, q4_k)
 JET_INSTANTIATE_SHARED_PACKED(JetPQ5_K, q5_k) JET_INSTANTIATE_SHARED_PACKED(JetPQ6_K, q6_k)
 
