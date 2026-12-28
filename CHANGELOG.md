@@ -2,6 +2,11 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.4.3] - 2026-12-29
+
+- **Rebuilt with Clack 0.10.11**: no kernel, inference, or CLI behavior changes.
+- **Fixed the minimum macOS version of the program**: it is now built for macOS 26.4, the version the README names, instead of the version of the build machine.
+
 ## [0.4.2] - 2026-12-28
 
 - **Renamed macOS (Apple Silicon) release archive**: switched from `jet-v<ver>-darwin-arm64.tar.gz` to `jet-v<ver>-macos-arm64.tar.gz` across `install.sh`, `src/update.cl`, tests, and docs.

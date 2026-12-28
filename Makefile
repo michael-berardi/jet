@@ -36,7 +36,7 @@ $(METALLIB_OUT): $(KERNEL_AIRS)
 kernels: $(METALLIB_OUT)
 
 bin:
-	clack build --release -o build/jet
+	MACOSX_DEPLOYMENT_TARGET=$(MACOS_MIN) clack build --release -o build/jet
 
 test: all
 	clack test tests/unit_tests.cl
