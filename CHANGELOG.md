@@ -2,6 +2,10 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.4.5] - 2027-01-01
+
+- **Rebuilt with Clack 0.10.13**: fixes borrowed-view use-after-free in `splitn`/`rsplitn` and view-returning calls; no kernel, inference, or CLI behavior changes.
+
 ## [0.4.4] - 2026-12-29
 
 - **Rebuilt with Clack 0.10.12**: no kernel, inference, or CLI behavior changes.

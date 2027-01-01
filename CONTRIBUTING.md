@@ -6,7 +6,7 @@ You need:
 
 - an M5 or later Mac with macOS 26.4 or newer
 - Xcode with the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain`)
-- [Clack](https://github.com/michael-berardi/clack) 0.10.12 or newer
+- [Clack](https://github.com/michael-berardi/clack) 0.10.13 or newer
 
 ```sh
 git clone https://github.com/michael-berardi/jet.git
