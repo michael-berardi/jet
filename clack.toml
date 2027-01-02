@@ -1,6 +1,6 @@
 [package]
 name = "jet"
-version = "0.4.5"
+version = "0.4.6"
 description = "High-speed native Apple silicon LLM inference engine in Clack with Metal 4.0 and DFlash2 speculative decoding."
 license = "Apache-2.0"
 repository = "https://github.com/michael-berardi/jet"

@@ -7,7 +7,7 @@ use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
 /// Matches `clack.toml`; a unit test holds the two together.
-pub const VERSION: &str = "0.4.5";
+pub const VERSION: &str = "0.4.6";
 
 const AGENT: &str = "jet-update-check";
 const METALLIB: &str = "jet.metallib";
