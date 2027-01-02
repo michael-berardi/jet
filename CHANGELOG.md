@@ -2,6 +2,10 @@
 
 Versions follow [Semantic Versioning](https://semver.org).
 
+## [0.4.7] - 2027-01-02
+
+- **Rebuilt with Clack 0.12.0**: no kernel, inference, or CLI behavior changes.
+
 ## [0.4.6] - 2027-01-02
 
 - **Rebuilt with Clack 0.11.0**: no kernel, inference, or CLI behavior changes.
